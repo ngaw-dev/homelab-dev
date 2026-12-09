@@ -471,6 +471,11 @@ fn print_followups(a: &Answers) {
     );
 
     println!(
+        "     {}",
+        "(Vite 8: use ws: { ... } with the same options, server.hmr is deprecated there)".dimmed()
+    );
+
+    println!(
         "  {} bootstrap/app.php — trust the edge proxy so the app sees https:",
         "2.".dimmed()
     );
@@ -501,7 +506,7 @@ fn print_followups(a: &Answers) {
     );
     println!(
         "     {}",
-        "docker compose run --rm --no-deps -u root --entrypoint sh app -c 'chown -R 1000:1000 storage bootstrap/cache'"
+        "docker compose run --rm --no-deps -u root --entrypoint sh node -c 'chown -R 1000:1000 storage bootstrap/cache node_modules public package-lock.json'"
             .bright_blue()
     );
 }
