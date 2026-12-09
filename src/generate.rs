@@ -1,0 +1,397 @@
+use crate::config::Answers;
+use crate::rustfs;
+
+/// One shell command, with optional stdin payload, working dir, env and a
+/// sudo marker.
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub description: String,
+    pub icon: &'static str,
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+    /// Wrap the command in sudo (privileged steps only).
+    pub sudo: bool,
+    /// Working directory for the command.
+    pub cwd: Option<String>,
+    /// Extra environment for the command.
+    pub env: Vec<(String, String)>,
+}
+
+impl Step {
+    fn plain(description: &str, icon: &'static str, program: &str, args: Vec<String>) -> Self {
+        Step {
+            description: description.to_string(),
+            icon,
+            program: program.to_string(),
+            args,
+            stdin: None,
+            sudo: false,
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+/// A planned action. Most of the plan is static shell steps; the dynamic
+/// markers carry state (captured credentials, mc bootstrap, .env rewrite).
+#[derive(Debug)]
+pub enum Action {
+    /// Run a fixed shell command.
+    Run(Step),
+    /// Run the database helper script and capture the generated credentials.
+    Db(Step),
+    /// Make sure an mc client exists (bootstraps it when missing).
+    EnsureMc,
+    /// Write the bucket policy JSON to a temp file for
+    /// `mc admin policy create` (stdin is not supported).
+    PolicyFile { path: String, content: String },
+    /// Backup and rewrite the project `.env` with the computed values.
+    WriteEnv,
+}
+
+/// The full provisioning plan, in execution order.
+pub fn build_plan(a: &Answers, root: &rustfs::RootKeys, aws: &rustfs::Keys) -> Vec<Action> {
+    let tmp = std::env::temp_dir().display().to_string().trim_end_matches('/').to_string();
+    // Isolated mc config so the tool never touches the user's ~/.mc.
+    let mc_dir = format!("{tmp}/homelab-dev-mc-{}", std::process::id());
+    let policy_path = format!("{tmp}/homelab-dev-policy-{}.json", a.project);
+    let mc_env = vec![("MC_CONFIG_DIR".to_string(), mc_dir)];
+    let conf = vhost_conf(a);
+
+    let mut plan = Vec::new();
+
+    // Shared infra must be up (dev network + db/redis/mailpit/rustfs).
+    plan.push(Action::Run(infra_check_step(a)));
+
+    // Stack templates: compose file + nginx/ + php/.
+    plan.push(Action::Run(Step::plain(
+        &format!("Copy {} compose file as docker-compose.yml", a.db.label()),
+        "📄",
+        "cp",
+        vec![
+            format!("{}/{}", a.templates_dir(), a.db.compose_file()),
+            format!("{}/docker-compose.yml", a.project_dir),
+        ],
+    )));
+    plan.push(Action::Run(Step::plain(
+        "Copy nginx/ and php/ stack templates",
+        "📁",
+        "cp",
+        vec![
+            "-r".into(),
+            format!("{}/nginx", a.templates_dir()),
+            format!("{}/php", a.templates_dir()),
+            a.project_dir.clone(),
+        ],
+    )));
+
+    // Database + user via the existing helper script (single source of
+    // truth); its output is captured to fill .env.
+    plan.push(Action::Db(Step::plain(
+        &format!("Create {} database + user {}", a.db.label(), a.dbname()),
+        "🗃️",
+        "bash",
+        vec![a.script_path(), a.dbname()],
+    )));
+
+    // RustFS: bucket + bucket-scoped user, driven with mc.
+    plan.push(Action::EnsureMc);
+    plan.push(Action::PolicyFile {
+        path: policy_path.clone(),
+        content: rustfs::bucket_policy(&a.bucket()),
+    });
+    plan.push(Action::Run(Step {
+        description: "Register mc alias for the shared RustFS".into(),
+        icon: "🪣",
+        program: "mc".into(),
+        args: vec![
+            "alias".into(),
+            "set".into(),
+            "homelab-dev".into(),
+            "http://127.0.0.1:9000".into(),
+            root.access.clone(),
+            root.secret.clone(),
+        ],
+        stdin: None,
+        sudo: false,
+        cwd: None,
+        env: mc_env.clone(),
+    }));
+    plan.push(Action::Run(Step {
+        description: format!("Create bucket {} (idempotent)", a.bucket()),
+        icon: "🪣",
+        program: "mc".into(),
+        args: vec![
+            "mb".into(),
+            "--ignore-existing".into(),
+            format!("homelab-dev/{}", a.bucket()),
+        ],
+        stdin: None,
+        sudo: false,
+        cwd: None,
+        env: mc_env.clone(),
+    }));
+    plan.push(Action::Run(Step {
+        description: format!("Create bucket-scoped policy {}", a.bucket_policy()),
+        icon: "🔐",
+        program: "mc".into(),
+        args: vec![
+            "admin".into(),
+            "policy".into(),
+            "create".into(),
+            "homelab-dev".into(),
+            a.bucket_policy(),
+            policy_path,
+        ],
+        stdin: None,
+        sudo: false,
+        cwd: None,
+        env: mc_env.clone(),
+    }));
+    plan.push(Action::Run(Step {
+        description: "Create the project S3 user with generated 64-hex keys".into(),
+        icon: "🔑",
+        program: "mc".into(),
+        args: vec![
+            "admin".into(),
+            "user".into(),
+            "add".into(),
+            "homelab-dev".into(),
+            aws.access.clone(),
+            aws.secret.clone(),
+        ],
+        stdin: None,
+        sudo: false,
+        cwd: None,
+        env: mc_env.clone(),
+    }));
+    plan.push(Action::Run(Step {
+        description: format!("Attach policy {} to the project user", a.bucket_policy()),
+        icon: "🔗",
+        program: "mc".into(),
+        args: vec![
+            "admin".into(),
+            "policy".into(),
+            "attach".into(),
+            "homelab-dev".into(),
+            a.bucket_policy(),
+            "--user".into(),
+            aws.access.clone(),
+        ],
+        stdin: None,
+        sudo: false,
+        cwd: None,
+        env: mc_env,
+    }));
+
+    // .env rewrite happens after credentials exist, before the stack boots
+    // (compose reads .env).
+    plan.push(Action::WriteEnv);
+
+    // Edge nginx vhost -> 127.0.0.1 published ports.
+    plan.push(Action::Run(Step {
+        description: format!("Write edge nginx vhost {}", a.vhost_path()),
+        icon: "⚙️",
+        program: "tee".into(),
+        args: vec![a.vhost_path()],
+        stdin: Some(conf),
+        sudo: true,
+        cwd: None,
+        env: Vec::new(),
+    }));
+    plan.push(Action::Run(Step {
+        description: "Enable site".into(),
+        icon: "🔗",
+        program: "ln".into(),
+        args: vec!["-sfn".into(), a.vhost_path(), "/etc/nginx/sites-enabled/".into()],
+        stdin: None,
+        sudo: true,
+        cwd: None,
+        env: Vec::new(),
+    }));
+    plan.push(Action::Run(Step {
+        description: "Test nginx configuration".into(),
+        icon: "🧪",
+        program: "nginx".into(),
+        args: vec!["-t".into()],
+        stdin: None,
+        sudo: true,
+        cwd: None,
+        env: Vec::new(),
+    }));
+    plan.push(Action::Run(Step {
+        description: "Reload nginx".into(),
+        icon: "🔄",
+        program: "systemctl".into(),
+        args: vec!["reload".into(), "nginx".into()],
+        stdin: None,
+        sudo: true,
+        cwd: None,
+        env: Vec::new(),
+    }));
+
+    // Bring the stack up and finish.
+    plan.push(Action::Run(Step {
+        description: "Build and start the stack".into(),
+        icon: "🚀",
+        program: "docker".into(),
+        args: vec!["compose".into(), "up".into(), "-d".into(), "--build".into()],
+        stdin: None,
+        sudo: false,
+        cwd: Some(a.project_dir.clone()),
+        env: Vec::new(),
+    }));
+    plan.push(Action::Run(Step {
+        description: "Clear Laravel config cache".into(),
+        icon: "🧹",
+        program: "docker".into(),
+        args: vec![
+            "compose".into(),
+            "exec".into(),
+            "-T".into(),
+            "app".into(),
+            "php".into(),
+            "artisan".into(),
+            "config:clear".into(),
+        ],
+        stdin: None,
+        sudo: false,
+        cwd: Some(a.project_dir.clone()),
+        env: Vec::new(),
+    }));
+    plan.push(Action::Run(Step::plain(
+        &format!("Verify {} (expect 200)", a.app_url()),
+        "✅",
+        "curl",
+        vec![
+            "-s".into(),
+            "-o".into(),
+            "/dev/null".into(),
+            "-w".into(),
+            "%{http_code}\\n".into(),
+            a.app_url(),
+        ],
+    )));
+
+    plan
+}
+
+/// Fail early when the shared infra the stack depends on is not up.
+fn infra_check_step(a: &Answers) -> Step {
+    let db_container = match a.db {
+        crate::config::DbFlavor::MariaDb => "mariadb",
+        crate::config::DbFlavor::Postgres => "postgres",
+    };
+    let script = [
+        "set -e",
+        "docker network inspect dev >/dev/null",
+        &format!("for c in {db_container} redis mailpit rustfs; do"),
+        "  docker ps --format '{{.Names}}' | grep -qx \"$c\" || { echo \"container $c is not running\"; exit 1; }",
+        "done",
+        "echo infra ok",
+    ]
+    .join("\n");
+    Step::plain("Check shared infra (dev network, containers)", "🩺", "sh", vec!["-c".into(), script])
+}
+
+/// Edge nginx vhost for the project: HTTP redirect + HTTPS reverse proxy to
+/// the published compose ports, with the Vite dev-server location block.
+pub fn vhost_conf(a: &Answers) -> String {
+    let tpl = r#"server {
+    listen 100.100.249.0:80;
+    server_name __FQN__;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 100.100.249.0:443 ssl http2;
+    server_name __FQN__;
+
+    include snippets/edge-ssl.conf;
+
+    # Vite dev server: assets + HMR websocket on the same origin. Only used while
+    # public/hot exists; port must match VITE_PORT in the project .env.
+    location ~ ^/(?:@vite|@id|@fs|@laravel-vite|__laravel_vite_plugin__|__vite_hmr|node_modules|resources)(?:/|$) {
+        proxy_pass http://127.0.0.1:__VITE_PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 300s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:__APP_PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+    }
+
+    access_log /var/log/nginx/__FQN__.access.log;
+    error_log  /var/log/nginx/__FQN__.error.log;
+}
+"#;
+    tpl.replace("__FQN__", &a.fqn())
+        .replace("__APP_PORT__", &a.app_port.to_string())
+        .replace("__VITE_PORT__", &a.vite_port.to_string())
+}
+
+/// The .env keys this tool owns, with the values filled in at call time
+/// (db password is captured from the script run, AWS keys are generated).
+///
+/// Laravel 11+ reads CACHE_STORE while older apps read CACHE_DRIVER, so both
+/// are set. Everything is upserted in place (first occurrence wins), fixing
+/// the duplicate-key footgun of appending to a stock .env.
+pub fn env_updates(
+    a: &Answers,
+    db_password: &str,
+    aws: &rustfs::Keys,
+    redis_password: &str,
+) -> Vec<(String, String)> {
+    vec![
+        ("APP_PORT".into(), a.app_port.to_string()),
+        ("VITE_PORT".into(), a.vite_port.to_string()),
+        ("APP_URL".into(), a.app_url()),
+        ("DB_CONNECTION".into(), a.db.connection().into()),
+        ("DB_HOST".into(), a.db.host().into()),
+        ("DB_PORT".into(), a.db.port().to_string()),
+        ("DB_DATABASE".into(), a.dbname()),
+        ("DB_USERNAME".into(), a.db_user()),
+        ("DB_PASSWORD".into(), db_password.to_string()),
+        // Cache/session/queue on the shared redis.
+        ("CACHE_STORE".into(), "redis".into()),
+        ("CACHE_DRIVER".into(), "redis".into()),
+        ("SESSION_DRIVER".into(), "redis".into()),
+        ("SESSION_LIFETIME".into(), "120".into()),
+        ("QUEUE_CONNECTION".into(), "redis".into()),
+        ("REDIS_CLIENT".into(), "phpredis".into()),
+        ("REDIS_HOST".into(), "redis".into()),
+        ("REDIS_PORT".into(), "6379".into()),
+        ("REDIS_PASSWORD".into(), redis_password.to_string()),
+        ("REDIS_PREFIX".into(), a.redis_prefix()),
+        // Shared Mailpit on the dev network.
+        ("MAIL_MAILER".into(), "smtp".into()),
+        ("MAIL_HOST".into(), "mailpit".into()),
+        ("MAIL_PORT".into(), "1025".into()),
+        ("MAIL_USERNAME".into(), "null".into()),
+        ("MAIL_PASSWORD".into(), "null".into()),
+        ("MAIL_ENCRYPTION".into(), "null".into()),
+        ("MAIL_FROM_ADDRESS".into(), "hello@example.com".into()),
+        ("MAIL_FROM_NAME".into(), "${APP_NAME}".into()),
+        // Shared RustFS, per-project bucket + scoped keys.
+        ("FILESYSTEM_DISK".into(), "s3".into()),
+        ("AWS_ACCESS_KEY_ID".into(), aws.access.clone()),
+        ("AWS_SECRET_ACCESS_KEY".into(), aws.secret.clone()),
+        ("AWS_DEFAULT_REGION".into(), "us-east-1".into()),
+        ("AWS_BUCKET".into(), a.bucket()),
+        ("AWS_ENDPOINT".into(), "http://rustfs:9000".into()),
+        ("AWS_USE_PATH_STYLE_ENDPOINT".into(), "true".into()),
+    ]
+}
