@@ -1,4 +1,4 @@
-use crate::config::Answers;
+use crate::config::{Answers, Stack};
 use crate::rustfs;
 
 /// One shell command, with optional stdin payload, working dir, env and a
@@ -50,166 +50,211 @@ pub enum Action {
     WriteEnv,
 }
 
-/// The full provisioning plan, in execution order.
-pub fn build_plan(a: &Answers, root: &rustfs::RootKeys, aws: &rustfs::Keys) -> Vec<Action> {
+/// The full provisioning plan, in execution order. Laravel stacks get the
+/// database + RustFS provisioning (needs `secrets`); Next.js stacks are
+/// minimal — templates, edge vhosts, .env, compose up.
+pub fn build_plan(
+    a: &Answers,
+    secrets: Option<(&rustfs::RootKeys, &rustfs::Keys)>,
+) -> Vec<Action> {
     let tmp = std::env::temp_dir().display().to_string().trim_end_matches('/').to_string();
     // Isolated mc config so the tool never touches the user's ~/.mc.
     let mc_dir = format!("{tmp}/homelab-dev-mc-{}", std::process::id());
     let policy_path = format!("{tmp}/homelab-dev-policy-{}.json", a.project);
     let mc_env = vec![("MC_CONFIG_DIR".to_string(), mc_dir)];
-    let conf = vhost_conf(a);
 
     let mut plan = Vec::new();
 
-    // Shared infra must be up (dev network + db/redis/mailpit/rustfs).
-    plan.push(Action::Run(infra_check_step(a)));
+    // Shared infra must be up (Laravel joins the dev network; Next.js is
+    // self-contained and only needs docker itself).
+    plan.push(Action::Run(match a.stack {
+        Stack::Laravel => infra_check_step(a),
+        Stack::Nextjs => docker_check_step(),
+    }));
 
-    // Stack templates: compose file + nginx/ + php/.
-    plan.push(Action::Run(Step::plain(
-        &format!("Copy {} compose file as docker-compose.yml", a.db.label()),
-        "📄",
-        "cp",
-        vec![
-            format!("{}/{}", a.templates_dir(), a.db.compose_file()),
-            format!("{}/docker-compose.yml", a.project_dir),
-        ],
-    )));
-    plan.push(Action::Run(Step::plain(
-        "Copy nginx/ and php/ stack templates",
-        "📁",
-        "cp",
-        vec![
-            "-r".into(),
-            format!("{}/nginx", a.templates_dir()),
-            format!("{}/php", a.templates_dir()),
-            a.project_dir.clone(),
-        ],
-    )));
+    // Stack templates.
+    match a.stack {
+        Stack::Laravel => {
+            plan.push(Action::Run(Step::plain(
+                &format!(
+                    "Copy {} compose file as docker-compose.yml",
+                    a.db_flavor().label()
+                ),
+                "📄",
+                "cp",
+                vec![
+                    format!("{}/{}", a.templates_dir(), a.db_flavor().compose_file()),
+                    format!("{}/docker-compose.yml", a.project_dir),
+                ],
+            )));
+            plan.push(Action::Run(Step::plain(
+                "Copy nginx/ and php/ stack templates",
+                "📁",
+                "cp",
+                vec![
+                    "-r".into(),
+                    format!("{}/nginx", a.templates_dir()),
+                    format!("{}/php", a.templates_dir()),
+                    a.project_dir.clone(),
+                ],
+            )));
+        }
+        Stack::Nextjs => {
+            plan.push(Action::Run(Step::plain(
+                "Copy Next.js compose file and Dockerfile",
+                "📁",
+                "cp",
+                vec![
+                    format!("{}/docker-compose.yml", a.templates_dir()),
+                    format!("{}/Dockerfile", a.templates_dir()),
+                    a.project_dir.clone(),
+                ],
+            )));
+        }
+    }
 
     // Database + user via the existing helper script (single source of
     // truth); its output is captured to fill .env.
-    plan.push(Action::Db(Step::plain(
-        &format!("Create {} database + user {}", a.db.label(), a.dbname()),
-        "🗃️",
-        "bash",
-        vec![a.script_path(), a.dbname()],
-    )));
+    if a.stack == Stack::Laravel {
+        plan.push(Action::Db(Step::plain(
+            &format!("Create {} database + user {}", a.db_flavor().label(), a.dbname()),
+            "🗃️",
+            "bash",
+            vec![a.script_path(), a.dbname()],
+        )));
+    }
 
     // RustFS: bucket + bucket-scoped user, driven with mc.
-    plan.push(Action::EnsureMc);
-    plan.push(Action::PolicyFile {
-        path: policy_path.clone(),
-        content: rustfs::bucket_policy(&a.bucket()),
-    });
-    plan.push(Action::Run(Step {
-        description: "Register mc alias for the shared RustFS".into(),
-        icon: "🪣",
-        program: "mc".into(),
-        args: vec![
-            "alias".into(),
-            "set".into(),
-            "homelab-dev".into(),
-            "http://127.0.0.1:9000".into(),
-            root.access.clone(),
-            root.secret.clone(),
-        ],
-        stdin: None,
-        sudo: false,
-        cwd: None,
-        env: mc_env.clone(),
-    }));
-    plan.push(Action::Run(Step {
-        description: format!("Create bucket {} (idempotent)", a.bucket()),
-        icon: "🪣",
-        program: "mc".into(),
-        args: vec![
-            "mb".into(),
-            "--ignore-existing".into(),
-            format!("homelab-dev/{}", a.bucket()),
-        ],
-        stdin: None,
-        sudo: false,
-        cwd: None,
-        env: mc_env.clone(),
-    }));
-    plan.push(Action::Run(Step {
-        description: format!("Create bucket-scoped policy {}", a.bucket_policy()),
-        icon: "🔐",
-        program: "mc".into(),
-        args: vec![
-            "admin".into(),
-            "policy".into(),
-            "create".into(),
-            "homelab-dev".into(),
-            a.bucket_policy(),
-            policy_path,
-        ],
-        stdin: None,
-        sudo: false,
-        cwd: None,
-        env: mc_env.clone(),
-    }));
-    plan.push(Action::Run(Step {
-        description: "Create the project S3 user with generated 64-hex keys".into(),
-        icon: "🔑",
-        program: "mc".into(),
-        args: vec![
-            "admin".into(),
-            "user".into(),
-            "add".into(),
-            "homelab-dev".into(),
-            aws.access.clone(),
-            aws.secret.clone(),
-        ],
-        stdin: None,
-        sudo: false,
-        cwd: None,
-        env: mc_env.clone(),
-    }));
-    plan.push(Action::Run(Step {
-        description: format!("Attach policy {} to the project user", a.bucket_policy()),
-        icon: "🔗",
-        program: "mc".into(),
-        args: vec![
-            "admin".into(),
-            "policy".into(),
-            "attach".into(),
-            "homelab-dev".into(),
-            a.bucket_policy(),
-            "--user".into(),
-            aws.access.clone(),
-        ],
-        stdin: None,
-        sudo: false,
-        cwd: None,
-        env: mc_env,
-    }));
+    if a.stack == Stack::Laravel {
+        let (root, aws) = secrets.expect("Laravel stacks need RustFS credentials");
+        plan.push(Action::EnsureMc);
+        plan.push(Action::PolicyFile {
+            path: policy_path.clone(),
+            content: rustfs::bucket_policy(&a.bucket()),
+        });
+        plan.push(Action::Run(Step {
+            description: "Register mc alias for the shared RustFS".into(),
+            icon: "🪣",
+            program: "mc".into(),
+            args: vec![
+                "alias".into(),
+                "set".into(),
+                "homelab-dev".into(),
+                "http://127.0.0.1:9000".into(),
+                root.access.clone(),
+                root.secret.clone(),
+            ],
+            stdin: None,
+            sudo: false,
+            cwd: None,
+            env: mc_env.clone(),
+        }));
+        plan.push(Action::Run(Step {
+            description: format!("Create bucket {} (idempotent)", a.bucket()),
+            icon: "🪣",
+            program: "mc".into(),
+            args: vec![
+                "mb".into(),
+                "--ignore-existing".into(),
+                format!("homelab-dev/{}", a.bucket()),
+            ],
+            stdin: None,
+            sudo: false,
+            cwd: None,
+            env: mc_env.clone(),
+        }));
+        plan.push(Action::Run(Step {
+            description: format!("Create bucket-scoped policy {}", a.bucket_policy()),
+            icon: "🔐",
+            program: "mc".into(),
+            args: vec![
+                "admin".into(),
+                "policy".into(),
+                "create".into(),
+                "homelab-dev".into(),
+                a.bucket_policy(),
+                policy_path,
+            ],
+            stdin: None,
+            sudo: false,
+            cwd: None,
+            env: mc_env.clone(),
+        }));
+        plan.push(Action::Run(Step {
+            description: "Create the project S3 user with generated 64-hex keys".into(),
+            icon: "🔑",
+            program: "mc".into(),
+            args: vec![
+                "admin".into(),
+                "user".into(),
+                "add".into(),
+                "homelab-dev".into(),
+                aws.access.clone(),
+                aws.secret.clone(),
+            ],
+            stdin: None,
+            sudo: false,
+            cwd: None,
+            env: mc_env.clone(),
+        }));
+        plan.push(Action::Run(Step {
+            description: format!("Attach policy {} to the project user", a.bucket_policy()),
+            icon: "🔗",
+            program: "mc".into(),
+            args: vec![
+                "admin".into(),
+                "policy".into(),
+                "attach".into(),
+                "homelab-dev".into(),
+                a.bucket_policy(),
+                "--user".into(),
+                aws.access.clone(),
+            ],
+            stdin: None,
+            sudo: false,
+            cwd: None,
+            env: mc_env,
+        }));
+    }
 
     // .env rewrite happens after credentials exist, before the stack boots
     // (compose reads .env).
     plan.push(Action::WriteEnv);
 
-    // Edge nginx vhost -> 127.0.0.1 published ports.
-    plan.push(Action::Run(Step {
-        description: format!("Write edge nginx vhost {}", a.vhost_path()),
-        icon: "⚙️",
-        program: "tee".into(),
-        args: vec![a.vhost_path()],
-        stdin: Some(conf),
-        sudo: true,
-        cwd: None,
-        env: Vec::new(),
-    }));
-    plan.push(Action::Run(Step {
-        description: "Enable site".into(),
-        icon: "🔗",
-        program: "ln".into(),
-        args: vec!["-sfn".into(), a.vhost_path(), "/etc/nginx/sites-enabled/".into()],
-        stdin: None,
-        sudo: true,
-        cwd: None,
-        env: Vec::new(),
-    }));
+    // Edge nginx vhost(s) -> 127.0.0.1 published ports. Next.js gets two:
+    // prod and dev (the dev vhost carries the Turbopack HMR websocket
+    // headers).
+    let vhosts: Vec<(String, String)> = match a.stack {
+        Stack::Laravel => vec![(a.vhost_path(), vhost_conf(a))],
+        Stack::Nextjs => vec![
+            (a.vhost_path(), vhost_prod_conf(a)),
+            (a.vhost_dev_path(), vhost_dev_conf(a)),
+        ],
+    };
+    for (path, conf) in &vhosts {
+        plan.push(Action::Run(Step {
+            description: format!("Write edge nginx vhost {path}"),
+            icon: "⚙️",
+            program: "tee".into(),
+            args: vec![path.clone()],
+            stdin: Some(conf.clone()),
+            sudo: true,
+            cwd: None,
+            env: Vec::new(),
+        }));
+    }
+    for (path, _) in &vhosts {
+        plan.push(Action::Run(Step {
+            description: "Enable site".into(),
+            icon: "🔗",
+            program: "ln".into(),
+            args: vec!["-sfn".into(), path.to_string(), "/etc/nginx/sites-enabled/".into()],
+            stdin: None,
+            sudo: true,
+            cwd: None,
+            env: Vec::new(),
+        }));
+    }
     plan.push(Action::Run(Step {
         description: "Test nginx configuration".into(),
         icon: "🧪",
@@ -242,24 +287,26 @@ pub fn build_plan(a: &Answers, root: &rustfs::RootKeys, aws: &rustfs::Keys) -> V
         cwd: Some(a.project_dir.clone()),
         env: Vec::new(),
     }));
-    plan.push(Action::Run(Step {
-        description: "Clear Laravel config cache".into(),
-        icon: "🧹",
-        program: "docker".into(),
-        args: vec![
-            "compose".into(),
-            "exec".into(),
-            "-T".into(),
-            "app".into(),
-            "php".into(),
-            "artisan".into(),
-            "config:clear".into(),
-        ],
-        stdin: None,
-        sudo: false,
-        cwd: Some(a.project_dir.clone()),
-        env: Vec::new(),
-    }));
+    if a.stack == Stack::Laravel {
+        plan.push(Action::Run(Step {
+            description: "Clear Laravel config cache".into(),
+            icon: "🧹",
+            program: "docker".into(),
+            args: vec![
+                "compose".into(),
+                "exec".into(),
+                "-T".into(),
+                "app".into(),
+                "php".into(),
+                "artisan".into(),
+                "config:clear".into(),
+            ],
+            stdin: None,
+            sudo: false,
+            cwd: Some(a.project_dir.clone()),
+            env: Vec::new(),
+        }));
+    }
     plan.push(Action::Run(Step::plain(
         &format!("Verify {} (expect 200)", a.app_url()),
         "✅",
@@ -277,9 +324,19 @@ pub fn build_plan(a: &Answers, root: &rustfs::RootKeys, aws: &rustfs::Keys) -> V
     plan
 }
 
+/// Light check for self-contained stacks: docker itself must work.
+fn docker_check_step() -> Step {
+    Step::plain(
+        "Check docker is usable",
+        "🩺",
+        "docker",
+        vec!["ps".into(), "--format".into(), "{{.Names}}".into()],
+    )
+}
+
 /// Fail early when the shared infra the stack depends on is not up.
 fn infra_check_step(a: &Answers) -> Step {
-    let db_container = match a.db {
+    let db_container = match a.db_flavor() {
         crate::config::DbFlavor::MariaDb => "mariadb",
         crate::config::DbFlavor::Postgres => "postgres",
     };
@@ -340,7 +397,86 @@ server {
 "#;
     tpl.replace("__FQN__", &a.fqn())
         .replace("__APP_PORT__", &a.app_port.to_string())
-        .replace("__VITE_PORT__", &a.vite_port.to_string())
+        .replace("__VITE_PORT__", &a.dev_port.to_string())
+}
+
+/// Edge nginx vhost for a Next.js prod stack: HTTP redirect + HTTPS reverse
+/// proxy to the published `web` container port. RSC streaming / Suspense /
+/// PPR must not be buffered.
+pub fn vhost_prod_conf(a: &Answers) -> String {
+    let tpl = r#"server {
+    listen 100.100.249.0:80;
+    server_name __FQN__;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 100.100.249.0:443 ssl http2;
+    server_name __FQN__;
+
+    include snippets/edge-ssl.conf;
+
+    location / {
+        proxy_pass http://127.0.0.1:__APP_PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        # RSC streaming / Suspense / PPR must not be buffered.
+        proxy_buffering off;
+        # Server Actions can run long.
+        proxy_read_timeout 300s;
+    }
+
+    access_log /var/log/nginx/__FQN__.access.log;
+    error_log  /var/log/nginx/__FQN__.error.log;
+}
+"#;
+    tpl.replace("__FQN__", &a.fqn())
+        .replace("__APP_PORT__", &a.app_port.to_string())
+}
+
+/// Edge nginx vhost for a Next.js dev stack (`dev` compose profile):
+/// same proxy pattern as prod, targeting the dev port, plus the websocket
+/// upgrade headers Turbopack HMR needs — without them the upgrade
+/// handshake fails and hot reload breaks.
+pub fn vhost_dev_conf(a: &Answers) -> String {
+    let tpl = r#"server {
+    listen 100.100.249.0:80;
+    server_name __DEV_FQN__;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 100.100.249.0:443 ssl http2;
+    server_name __DEV_FQN__;
+
+    include snippets/edge-ssl.conf;
+
+    location / {
+        proxy_pass http://127.0.0.1:__DEV_PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        # Turbopack HMR runs a websocket on the same origin — without
+        # these the upgrade handshake fails and hot reload breaks.
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+
+    access_log /var/log/nginx/__DEV_FQN__.access.log;
+    error_log  /var/log/nginx/__DEV_FQN__.error.log;
+}
+"#;
+    tpl.replace("__DEV_FQN__", &a.dev_fqn())
+        .replace("__DEV_PORT__", &a.dev_port.to_string())
 }
 
 /// Host uid/gid of the running process. The stack templates run every
@@ -355,8 +491,10 @@ fn host_uid_gid() -> (u32, u32) {
     }
 }
 
-/// The .env keys this tool owns, with the values filled in at call time
-/// (db password is captured from the script run, AWS keys are generated).
+/// The .env keys this tool owns, with the values filled in at call time,
+/// selected by stack. The database password is captured from the script run
+/// and the AWS keys are generated (Laravel only; the arguments are ignored
+/// for Next.js).
 ///
 /// Laravel 11+ reads CACHE_STORE while older apps read CACHE_DRIVER, so both
 /// are set. Everything is upserted in place (first occurrence wins), fixing
@@ -368,17 +506,37 @@ pub fn env_updates(
     redis_password: &str,
 ) -> Vec<(String, String)> {
     let (uid, gid) = host_uid_gid();
-    vec![
+    let mut updates: Vec<(String, String)> = vec![
         // Compose stack user: unprivileged, matching the invoking user's
         // file ownership (see the templates' `user: "${UID:-1000}:..."`).
         ("UID".into(), uid.to_string()),
         ("GID".into(), gid.to_string()),
         ("APP_PORT".into(), a.app_port.to_string()),
-        ("VITE_PORT".into(), a.vite_port.to_string()),
+        (a.dev_port_key().into(), a.dev_port.to_string()),
         ("APP_URL".into(), a.app_url()),
-        ("DB_CONNECTION".into(), a.db.connection().into()),
-        ("DB_HOST".into(), a.db.host().into()),
-        ("DB_PORT".into(), a.db.port().to_string()),
+    ];
+    match a.stack {
+        Stack::Laravel => updates.extend(laravel_env_updates(a, db_password, aws, redis_password)),
+        // Minimal: no database, redis, mailpit or S3 — Next.js apps bring
+        // their own persistence. Compose only interpolates the port keys;
+        // the rest is documentation for host-side `next` runs.
+        Stack::Nextjs => updates.push(("NEXT_TELEMETRY_DISABLED".into(), "1".into())),
+    }
+    updates
+}
+
+/// The Laravel-specific .env keys.
+fn laravel_env_updates(
+    a: &Answers,
+    db_password: &str,
+    aws: &rustfs::Keys,
+    redis_password: &str,
+) -> Vec<(String, String)> {
+    let db = a.db_flavor();
+    vec![
+        ("DB_CONNECTION".into(), db.connection().into()),
+        ("DB_HOST".into(), db.host().into()),
+        ("DB_PORT".into(), db.port().to_string()),
         ("DB_DATABASE".into(), a.dbname()),
         ("DB_USERNAME".into(), a.db_user()),
         ("DB_PASSWORD".into(), db_password.to_string()),

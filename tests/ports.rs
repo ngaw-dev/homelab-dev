@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use homelab_dev::ports::{
-    nearest_free, parse_docker_ports, parse_env_claims, parse_ss_ports, PORT_CHOICES, PORT_MAX,
-    PORT_MIN,
+    nearest_free, parse_docker_ports, parse_env_claims, parse_ss_ports, prompt_options,
+    PORT_CHOICES, PORT_MAX, PORT_MIN,
 };
 
 #[test]
@@ -62,14 +62,40 @@ fn parse_docker_published_ports() {
 }
 
 #[test]
-fn parse_env_claims_reads_both_port_keys() {
-    let env = "APP_PORT=9111\nVITE_PORT=9112\n#APP_PORT=1\nAPP_PORTX=3\nAPP_PORT=\"9113\"\n";
+fn parse_env_claims_reads_all_three_port_keys() {
+    let env = "APP_PORT=9111\nVITE_PORT=9112\nAPP_DEV_PORT=9113\n#APP_PORT=1\nAPP_PORTX=3\nAPP_PORT=\"9114\"\n";
     let claims = parse_env_claims(env);
-    assert_eq!(claims, BTreeSet::from([9111, 9112, 9113]));
+    assert_eq!(claims, BTreeSet::from([9111, 9112, 9113, 9114]));
 }
 
 #[test]
 fn parse_env_claims_ignores_invalid_lines() {
     let claims = parse_env_claims("APP_PORT=\nVITE_PORT=abc\nAPP_PORT=-1\n");
     assert!(claims.is_empty());
+}
+
+#[test]
+fn prompt_options_keeps_own_port_even_out_of_range() {
+    // A manually provisioned project on 3000 (outside 9100-9999) keeps its
+    // port on re-run, with in-range alternatives behind it.
+    let taken: BTreeSet<u16> = [9100, 9101].into_iter().collect();
+    let options = prompt_options(&taken, &[], Some(3000));
+    assert_eq!(options[0], 3000);
+    assert_eq!(&options[1..], &[9102, 9103, 9104, 9105, 9106]);
+
+    // In-range own ports keep the cursor position they always had.
+    let taken: BTreeSet<u16> = [9100, 9101, 9103, 9104].into_iter().collect();
+    let options = prompt_options(&taken, &[], Some(9102));
+    assert_eq!(options[0], 9102);
+}
+
+#[test]
+fn prompt_options_drops_taken_or_excluded_own_port() {
+    let taken: BTreeSet<u16> = [3000, 9100].into_iter().collect();
+    let options = prompt_options(&taken, &[], Some(3000));
+    assert_eq!(options, vec![9101, 9102, 9103, 9104, 9105]);
+
+    let taken: BTreeSet<u16> = [9100, 9101].into_iter().collect();
+    let options = prompt_options(&taken, &[9102], None);
+    assert_eq!(options, vec![9103, 9104, 9105, 9106, 9107]);
 }

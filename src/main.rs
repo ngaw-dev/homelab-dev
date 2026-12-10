@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use homelab_dev::config::{self, Answers, DbFlavor};
+use homelab_dev::config::{self, Answers, DbFlavor, Stack};
 use homelab_dev::env_file;
 use homelab_dev::execute::{self, Failure};
 use homelab_dev::generate::{self, Action};
@@ -16,42 +16,72 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let execute_now = args.iter().any(|a| a == "-y" || a == "--yes");
     let pgsql = args.iter().any(|a| a == "--pgsql");
+    let next_flag = args.iter().any(|a| a == "--next");
+    let laravel_flag = args.iter().any(|a| a == "--laravel");
+    if next_flag && laravel_flag {
+        bail!("--next and --laravel are mutually exclusive");
+    }
     let positional: Vec<String> = args
         .iter()
         .filter(|a| !a.starts_with('-'))
         .cloned()
         .collect();
     for a in &args {
-        if a.starts_with('-') && !["-y", "--yes", "--pgsql"].contains(&a.as_str()) {
-            bail!("unknown flag {a}\nusage: homelab-dev [project] [-y] [--pgsql]");
+        if a.starts_with('-')
+            && !["-y", "--yes", "--pgsql", "--next", "--laravel"].contains(&a.as_str())
+        {
+            bail!(
+                "unknown flag {a}\nusage: homelab-dev [project] [-y] [--pgsql] [--next|--laravel]"
+            );
         }
     }
 
-    println!("{}", ui::banner());
-    println!("  {}\n", "laravel stack provisioning, interactive".dimmed());
-
-    // The tool always operates on the Laravel project it is run from.
+    // The tool always operates on the project it is run from. The stack is
+    // detected from the project layout; --next/--laravel override it.
     let project_dir = std::env::current_dir()
         .context("cannot resolve current directory")?
         .canonicalize()
         .unwrap_or_else(|_| std::env::current_dir().expect("cwd"));
-    if !project_dir.join("artisan").is_file() {
-        bail!(
-            "no artisan in {} — run homelab-dev from a Laravel project root",
-            project_dir.display()
-        );
-    }
     let project_dir = project_dir.display().to_string();
+    let stack = match (next_flag, laravel_flag) {
+        (true, false) => Stack::Nextjs,
+        (false, true) => Stack::Laravel,
+        _ => config::detect_stack(&project_dir).with_context(|| {
+            format!(
+                "cannot detect the stack of {} (no artisan, no next config) — pass --next or --laravel",
+                project_dir
+            )
+        })?,
+    };
     let interactive = positional.is_empty();
+
+    println!("{}", ui::banner());
+    println!(
+        "  {}\n",
+        format!("{} stack provisioning, interactive", stack.label().to_lowercase()).dimmed()
+    );
 
     let docker_dir = expand_tilde("~/docker");
     let personal_dir = expand_tilde("~/personal");
 
     let (project, db) = match positional.first() {
-        None => prompt_identity(&project_dir)?,
+        None => prompt_identity(stack, &project_dir)?,
         Some(name) => (
             name.trim().to_lowercase(),
-            if pgsql { DbFlavor::Postgres } else { DbFlavor::MariaDb },
+            match stack {
+                Stack::Laravel => {
+                    Some(if pgsql { DbFlavor::Postgres } else { DbFlavor::MariaDb })
+                }
+                Stack::Nextjs => {
+                    if pgsql {
+                        println!(
+                            "{}",
+                            ui::warn("--pgsql has no effect on Next.js stacks (no database provisioning)")
+                        );
+                    }
+                    None
+                }
+            },
         ),
     };
     if config::validate_project(&project) != inquire::validator::Validation::Valid {
@@ -61,37 +91,61 @@ fn main() -> Result<()> {
     }
 
     // Shared infra files must be where we expect them.
-    let templates = format!("{docker_dir}/docker/laravel");
-    for path in [
-        format!("{}/{}", templates, db.compose_file()),
-        format!("{templates}/nginx"),
-        format!("{templates}/php"),
-        format!("{}/services/{}", docker_dir, db.create_script()),
-        format!("{docker_dir}/.env"),
-    ] {
-        if !Path::new(&path).exists() {
+    let templates = format!("{docker_dir}/docker/{}", stack.templates_subdir());
+    let mut required = vec![format!("{docker_dir}/.env")];
+    match stack {
+        Stack::Laravel => {
+            let db = db.expect("interactive Laravel prompts always set db");
+            required.push(format!("{}/{}", templates, db.compose_file()));
+            required.push(format!("{templates}/nginx"));
+            required.push(format!("{templates}/php"));
+            required.push(format!(
+                "{}/services/{}",
+                docker_dir,
+                db.create_script()
+            ));
+        }
+        Stack::Nextjs => {
+            required.push(format!("{templates}/docker-compose.yml"));
+            required.push(format!("{templates}/Dockerfile"));
+        }
+    }
+    for path in &required {
+        if !Path::new(path).exists() {
             bail!("missing {path} — expected the homelab docker repo at {docker_dir}");
         }
     }
 
-    let docker_env = std::fs::read_to_string(format!("{docker_dir}/.env"))
-        .with_context(|| format!("cannot read {docker_dir}/.env"))?;
-    let redis_password =
-        env_file::env_value(&docker_env, "REDIS_PASSWORD").unwrap_or_default();
-    if redis_password.is_empty() {
-        println!("{}", ui::warn("REDIS_PASSWORD missing in ~/docker/.env — .env will get an empty value"));
-    }
-    let root = rustfs::parse_rustfs_root(&docker_env)
-        .context("RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY missing from ~/docker/.env")?;
-    let aws = rustfs::generate_keys();
+    // Secrets only matter for Laravel (RustFS + redis); Next.js stacks are
+    // minimal and never touch them.
+    let (redis_password, root, aws) = if stack == Stack::Laravel {
+        let docker_env = std::fs::read_to_string(format!("{docker_dir}/.env"))
+            .with_context(|| format!("cannot read {docker_dir}/.env"))?;
+        let redis_password =
+            env_file::env_value(&docker_env, "REDIS_PASSWORD").unwrap_or_default();
+        if redis_password.is_empty() {
+            println!("{}", ui::warn("REDIS_PASSWORD missing in ~/docker/.env — .env will get an empty value"));
+        }
+        let root = rustfs::parse_rustfs_root(&docker_env)
+            .context("RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY missing from ~/docker/.env")?;
+        let aws = rustfs::generate_keys();
+        (redis_password, Some(root), Some(aws))
+    } else {
+        (String::new(), None, None)
+    };
 
     // Ports: the project's own .env ports stay reserved for itself (stable
-    // re-runs); live listeners, docker publishes and sibling projects'
-    // claims are taken.
+    // re-runs — even outside 9100-9999, so manually provisioned projects
+    // keep their ports); live listeners, docker publishes and sibling
+    // projects' claims are taken.
     let own_env =
         std::fs::read_to_string(format!("{project_dir}/.env")).unwrap_or_default();
     let own_app = env_file::env_value(&own_env, "APP_PORT").and_then(|v| v.parse().ok());
-    let own_vite = env_file::env_value(&own_env, "VITE_PORT").and_then(|v| v.parse().ok());
+    let dev_port_key = match stack {
+        Stack::Laravel => "VITE_PORT",
+        Stack::Nextjs => "APP_DEV_PORT",
+    };
+    let own_dev = env_file::env_value(&own_env, dev_port_key).and_then(|v| v.parse().ok());
     let taken = ports::scan_taken(&personal_dir, &project_dir);
 
     let app_port = if interactive {
@@ -103,35 +157,39 @@ fn main() -> Result<()> {
         )?
     } else {
         own_app
-            .filter(|p| ports::in_range(*p) && !taken.contains(p))
+            .filter(|p| !taken.contains(p))
             .unwrap_or_else(|| ports::nearest_free(&taken, &[], 1)[0])
     };
-    let vite_port = if interactive {
-        prompt_port(
-            "VITE_PORT (node dev server, published on 127.0.0.1)",
-            &taken,
-            &[app_port],
-            own_vite,
-        )?
+    let dev_port = if interactive {
+        prompt_port(dev_port_prompt_label(stack), &taken, &[app_port], own_dev)?
     } else {
-        own_vite
-            .filter(|p| ports::in_range(*p) && !taken.contains(p) && *p != app_port)
+        own_dev
+            .filter(|p| !taken.contains(p) && *p != app_port)
             .unwrap_or_else(|| ports::nearest_free(&taken, &[app_port], 1)[0])
     };
 
     let answers = Answers {
         project: project.clone(),
         project_dir: project_dir.clone(),
+        stack,
         db,
         app_port,
-        vite_port,
+        dev_port,
         docker_dir: docker_dir.clone(),
     };
     print_summary(&answers);
 
-    let plan = generate::build_plan(&answers, &root, &aws);
+    let plan = generate::build_plan(&answers, root.as_ref().zip(aws.as_ref()));
     // Secrets never printed: shared root keys + the generated project keys.
-    let mask = vec![root.access, root.secret, aws.access.clone(), aws.secret.clone()];
+    let mask: Vec<String> = match (&root, &aws) {
+        (Some(root), Some(aws)) => vec![
+            root.access.clone(),
+            root.secret.clone(),
+            aws.access.clone(),
+            aws.secret.clone(),
+        ],
+        _ => Vec::new(),
+    };
 
     if !execute_now {
         dry_run(&answers, &plan, &mask, &own_env, redis_password.is_empty());
@@ -210,7 +268,7 @@ fn main() -> Result<()> {
                 write_env(
                     &answers,
                     &own_env,
-                    &aws,
+                    aws.as_ref(),
                     &db_password,
                     &redis_password,
                     &mut failures,
@@ -248,35 +306,51 @@ fn main() -> Result<()> {
 }
 
 /// Interactive identity prompts: project name (defaults to the folder name)
-/// and the database flavor.
-fn prompt_identity(project_dir: &str) -> Result<(String, DbFlavor)> {
+/// and, for Laravel stacks, the database flavor.
+fn prompt_identity(stack: Stack, project_dir: &str) -> Result<(String, Option<DbFlavor>)> {
     let default_name = basename(project_dir).to_lowercase();
-    let project = Text::new("Project name (subdomain, bucket, database)")
-        .with_default(&default_name)
-        .with_validator(|v: &str| Ok(config::validate_project(v.trim())))
-        .prompt()?;
-    let db = Select::new("Database", vec!["MariaDB".to_string(), "PostgreSQL".to_string()])
-        .with_starting_cursor(0)
-        .prompt()?;
-    Ok((
-        project.trim().to_string(),
-        if db == "PostgreSQL" {
-            DbFlavor::Postgres
-        } else {
-            DbFlavor::MariaDb
-        },
-    ))
+    let project = Text::new(if stack == Stack::Laravel {
+        "Project name (subdomain, bucket, database)"
+    } else {
+        "Project name (subdomain)"
+    })
+    .with_default(&default_name)
+    .with_validator(|v: &str| Ok(config::validate_project(v.trim())))
+    .prompt()?;
+    let db = match stack {
+        Stack::Laravel => {
+            let db = Select::new("Database", vec!["MariaDB".to_string(), "PostgreSQL".to_string()])
+                .with_starting_cursor(0)
+                .prompt()?;
+            Some(if db == "PostgreSQL" {
+                DbFlavor::Postgres
+            } else {
+                DbFlavor::MariaDb
+            })
+        }
+        Stack::Nextjs => None,
+    };
+    Ok((project.trim().to_string(), db))
 }
 
-/// Port prompt: the 5 free ports nearest 9100, cursor on the project's
-/// current port when it is still free (Enter = highlighted = default).
+/// Prompt label for the dev-server port, named after the stack's key.
+fn dev_port_prompt_label(stack: Stack) -> &'static str {
+    match stack {
+        Stack::Laravel => "VITE_PORT (node dev server, published on 127.0.0.1)",
+        Stack::Nextjs => "APP_DEV_PORT (dev container, published on 127.0.0.1)",
+    }
+}
+
+/// Port prompt: the 5 free ports nearest 9100 (plus the project's own port
+/// when it is free, even outside the range), cursor on the project's
+/// current port when present (Enter = highlighted = default).
 fn prompt_port(
     label: &str,
     taken: &BTreeSet<u16>,
     exclude: &[u16],
     own: Option<u16>,
 ) -> Result<u16> {
-    let options = ports::nearest_free(taken, exclude, ports::PORT_CHOICES);
+    let options = ports::prompt_options(taken, exclude, own);
     if options.is_empty() {
         bail!("no free ports left in {}..={}", ports::PORT_MIN, ports::PORT_MAX);
     }
@@ -346,7 +420,7 @@ fn dry_run(
     print_followups(a);
 
     let mut rerun = format!("homelab-dev {}", a.project);
-    if a.db == DbFlavor::Postgres {
+    if a.stack == Stack::Laravel && a.db == Some(DbFlavor::Postgres) {
         rerun.push_str(" --pgsql");
     }
     rerun.push_str(" -y");
@@ -358,15 +432,17 @@ fn dry_run(
 }
 
 /// Backup (pre-tool state) then rewrite .env with the computed values.
+/// `aws` is `None` for Next.js stacks (the key set is stack-selected inside
+/// `generate::env_updates` and never touches the S3 keys).
 fn write_env(
     a: &Answers,
     existing: &str,
-    aws: &rustfs::Keys,
+    aws: Option<&rustfs::Keys>,
     db_password: &str,
     redis_password: &str,
     failures: &mut Vec<Failure>,
 ) {
-    if db_password.is_empty() {
+    if a.stack == Stack::Laravel && db_password.is_empty() {
         println!(
             "  {}",
             ui::warn("db password unknown (script failed?) — DB_PASSWORD written empty")
@@ -381,7 +457,12 @@ fn write_env(
                 output: e.to_string(),
             });
         }
-    let updates = generate::env_updates(a, db_password, aws, redis_password);
+    // Next.js stacks have no S3 keys; env_updates ignores them there.
+    let empty_keys = rustfs::Keys {
+        access: String::new(),
+        secret: String::new(),
+    };
+    let updates = generate::env_updates(a, db_password, aws.unwrap_or(&empty_keys), redis_password);
     let (content, removed) = env_file::upsert(existing, &updates);
     if let Err(e) = std::fs::write(&env_path, content) {
         failures.push(Failure {
@@ -434,26 +515,73 @@ fn print_summary(a: &Answers) {
     println!("{}", ui::section("Plan"));
     println!("{}", ui::label_value("Project", &a.project));
     println!("{}", ui::label_value("Directory", &a.project_dir));
+    println!("{}", ui::label_value("Stack", a.stack.label()));
     println!("{}", ui::label_value("Site", &a.app_url()));
-    println!(
-        "{}",
-        ui::label_value("Stack", &format!("docker compose ({})", a.db.label()))
-    );
+    if a.stack == Stack::Nextjs {
+        println!("{}", ui::label_value("Dev site", &a.dev_url()));
+    }
     println!("{}", ui::label_value("APP_PORT", &a.app_port.to_string()));
-    println!("{}", ui::label_value("VITE_PORT", &a.vite_port.to_string()));
     println!(
         "{}",
-        ui::label_value("Database", &format!("{} / {}", a.dbname(), a.db_user()))
+        ui::label_value(a.dev_port_key(), &a.dev_port.to_string())
     );
-    println!(
-        "{}",
-        ui::label_value("Bucket", &format!("{} (policy {})", a.bucket(), a.bucket_policy()))
-    );
+    if a.stack == Stack::Laravel {
+        println!(
+            "{}",
+            ui::label_value(
+                "Database",
+                &format!("{} / {}", a.dbname(), a.db_user())
+            )
+        );
+        println!(
+            "{}",
+            ui::label_value("Bucket", &format!("{} (policy {})", a.bucket(), a.bucket_policy()))
+        );
+    }
 }
 
 /// Steps that stay manual: app-code tweaks the tool refuses to regex-patch.
 fn print_followups(a: &Answers) {
     println!("\n{}", ui::section("Manual app tweaks (not automated)"));
+
+    if a.stack == Stack::Nextjs {
+        println!(
+            "  {} next.config.ts — allow the dev vhost origin (dev servers block cross-origin assets):",
+            "1.".dimmed()
+        );
+        println!(
+            "{}",
+            format!(r#"     allowedDevOrigins: ["{}"],"#, a.dev_fqn()).dimmed()
+        );
+
+        println!(
+            "  {} next.config.ts — the stack Dockerfile builds the standalone output:",
+            "2.".dimmed()
+        );
+        println!("{}", r#"     output: "standalone","#.dimmed());
+
+        println!(
+            "  {} package.json — scripts to drive the dev profile (like ~/personal/znext):",
+            "3.".dimmed()
+        );
+        println!(
+            "{}",
+            format!(
+                r#"     "dev": "docker compose --profile dev up -d dev && echo dev server → {}","#,
+                a.dev_url()
+            )
+            .dimmed()
+        );
+        println!(
+            "{}",
+            r#"     "dev:logs": "docker compose --profile dev logs -f dev","#.dimmed()
+        );
+        println!(
+            "{}",
+            r#"     "dev:down": "docker compose --profile dev down --remove-orphans","#.dimmed()
+        );
+        return;
+    }
 
     println!("  {} vite.config.js — HMR must target the public host:", "1.".dimmed());
     println!(

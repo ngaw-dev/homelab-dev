@@ -1,16 +1,25 @@
-use homelab_dev::config::{validate_project, Answers, DbFlavor};
+use homelab_dev::config::{self, validate_project, Answers, DbFlavor, Stack};
 use homelab_dev::execute;
 use homelab_dev::generate::{self, Action};
 use homelab_dev::rustfs;
 
-fn answers() -> Answers {
+fn laravel_answers() -> Answers {
     Answers {
         project: "ztest".into(),
         project_dir: "/home/amolw/personal/ztest".into(),
-        db: DbFlavor::MariaDb,
+        stack: Stack::Laravel,
+        db: Some(DbFlavor::MariaDb),
         app_port: 9111,
-        vite_port: 9112,
+        dev_port: 9112,
         docker_dir: "/home/amolw/docker".into(),
+    }
+}
+
+fn nextjs_answers() -> Answers {
+    Answers {
+        stack: Stack::Nextjs,
+        db: None,
+        ..laravel_answers()
     }
 }
 
@@ -29,7 +38,11 @@ fn keys() -> (rustfs::RootKeys, rustfs::Keys) {
 
 fn plan() -> Vec<Action> {
     let (root, aws) = keys();
-    generate::build_plan(&answers(), &root, &aws)
+    generate::build_plan(&laravel_answers(), Some((&root, &aws)))
+}
+
+fn next_plan() -> Vec<Action> {
+    generate::build_plan(&nextjs_answers(), None)
 }
 
 fn vhost_conf(steps: &[Action]) -> String {
@@ -46,25 +59,65 @@ fn vhost_conf(steps: &[Action]) -> String {
 
 #[test]
 fn fqn_and_derived_names() {
-    let a = answers();
+    let a = laravel_answers();
     assert_eq!(a.fqn(), "ztest.amolw.fyi");
     assert_eq!(a.app_url(), "https://ztest.amolw.fyi");
+    assert_eq!(a.dev_fqn(), "ztest-dev.amolw.fyi");
+    assert_eq!(a.dev_url(), "https://ztest-dev.amolw.fyi");
     assert_eq!(a.dbname(), "ztest");
     assert_eq!(a.db_user(), "ztest_user");
     assert_eq!(a.bucket(), "ztest");
     assert_eq!(a.bucket_policy(), "ztest-rw");
     assert_eq!(a.redis_prefix(), "ztest_");
+    assert_eq!(a.dev_port_key(), "VITE_PORT");
     assert_eq!(
         a.vhost_path(),
         "/etc/nginx/sites-available/ztest.amolw.fyi.conf"
     );
+    assert_eq!(
+        a.templates_dir(),
+        "/home/amolw/docker/docker/laravel"
+    );
 
-    let mut hyphenated = answers();
+    let next = nextjs_answers();
+    assert_eq!(next.dev_fqn(), "ztest-dev.amolw.fyi");
+    assert_eq!(next.dev_port_key(), "APP_DEV_PORT");
+    assert_eq!(next.vhost_dev_path(), "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf");
+    assert_eq!(next.templates_dir(), "/home/amolw/docker/docker/nextjs");
+
+    let mut hyphenated = laravel_answers();
     hyphenated.project = "my-app".into();
     assert_eq!(hyphenated.fqn(), "my-app.amolw.fyi");
+    assert_eq!(hyphenated.dev_fqn(), "my-app-dev.amolw.fyi");
     assert_eq!(hyphenated.dbname(), "my_app");
     assert_eq!(hyphenated.db_user(), "my_app_user");
     assert_eq!(hyphenated.redis_prefix(), "my-app_");
+}
+
+#[test]
+fn detect_stack_from_project_layout() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("homelab-dev-detect-{}", std::process::id()));
+    let touch = |rel: &str| {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(rel), "").unwrap();
+    };
+
+    assert_eq!(config::detect_stack(&dir.display().to_string()), None);
+
+    touch("artisan");
+    assert_eq!(config::detect_stack(&dir.display().to_string()), Some(Stack::Laravel));
+    fs::remove_file(dir.join("artisan")).unwrap();
+
+    touch("next.config.ts");
+    assert_eq!(config::detect_stack(&dir.display().to_string()), Some(Stack::Nextjs));
+    fs::remove_file(dir.join("next.config.ts")).unwrap();
+
+    touch("package.json");
+    assert_eq!(config::detect_stack(&dir.display().to_string()), None);
+    fs::write(dir.join("package.json"), r#"{"dependencies": {"next": "16.5.1"}}"#).unwrap();
+    assert_eq!(config::detect_stack(&dir.display().to_string()), Some(Stack::Nextjs));
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -113,11 +166,11 @@ fn vhost_proxies_app_and_vite_ports() {
 
 #[test]
 fn vhost_ports_follow_answers() {
-    let mut a = answers();
+    let mut a = laravel_answers();
     a.app_port = 9310;
-    a.vite_port = 9311;
+    a.dev_port = 9311;
     let (root, aws) = keys();
-    let conf = vhost_conf(&generate::build_plan(&a, &root, &aws));
+    let conf = vhost_conf(&generate::build_plan(&a, Some((&root, &aws))));
     assert!(conf.contains("proxy_pass http://127.0.0.1:9310;"));
     assert!(conf.contains("proxy_pass http://127.0.0.1:9311;"));
 }
@@ -152,10 +205,10 @@ fn copy_steps_use_flavor_templates() {
     );
 
     // Postgres flavor swaps compose file + script.
-    let mut a = answers();
-    a.db = DbFlavor::Postgres;
+    let mut a = laravel_answers();
+    a.db = Some(DbFlavor::Postgres);
     let (root, aws) = keys();
-    let pg_steps = generate::build_plan(&a, &root, &aws);
+    let pg_steps = generate::build_plan(&a, Some((&root, &aws)));
     let cp_pg: Vec<&generate::Step> = pg_steps
         .iter()
         .filter_map(|s| match s {
@@ -308,10 +361,10 @@ fn infra_check_probes_flavor_container_and_network() {
     assert!(script.contains("docker network inspect dev"));
     assert!(script.contains("for c in mariadb redis mailpit rustfs; do"));
 
-    let mut a = answers();
-    a.db = DbFlavor::Postgres;
+    let mut a = laravel_answers();
+    a.db = Some(DbFlavor::Postgres);
     let (root, aws) = keys();
-    let pg = generate::build_plan(&a, &root, &aws);
+    let pg = generate::build_plan(&a, Some((&root, &aws)));
     let check = pg
         .iter()
         .find_map(|s| match s {
@@ -326,7 +379,7 @@ fn infra_check_probes_flavor_container_and_network() {
 fn env_updates_fill_every_key() {
     let (root, aws) = keys();
     let _ = root;
-    let a = answers();
+    let a = laravel_answers();
     let updates = generate::env_updates(&a, "dbpw", &aws, "redispw");
     let value = |k: &str| {
         updates
@@ -367,8 +420,8 @@ fn env_updates_fill_every_key() {
 
 #[test]
 fn env_updates_follow_pg_flavor() {
-    let mut a = answers();
-    a.db = DbFlavor::Postgres;
+    let mut a = laravel_answers();
+    a.db = Some(DbFlavor::Postgres);
     let (_, aws) = keys();
     let updates = generate::env_updates(&a, "dbpw", &aws, "rpw");
     let value = |k: &str| {
@@ -420,4 +473,131 @@ fn parse_rustfs_root_from_docker_env() {
     assert_eq!(root.secret, "def");
     assert!(rustfs::parse_rustfs_root("RUSTFS_ACCESS_KEY=abc\n").is_none());
     assert!(rustfs::parse_rustfs_root("").is_none());
+}
+
+// ----- Next.js stacks (minimal: no db, no RustFS) -----
+
+#[test]
+fn nextjs_plan_has_no_db_or_rustfs_steps() {
+    let steps = next_plan();
+    assert!(
+        steps.iter().all(|a| !matches!(a, Action::Db(_))),
+        "no database step"
+    );
+    assert!(
+        steps.iter().all(|a| !matches!(a, Action::EnsureMc | Action::PolicyFile { .. })),
+        "no mc bootstrap or policy step"
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|a| !matches!(a, Action::Run(s) if s.program == "mc")),
+        "no mc steps"
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|a| !matches!(a, Action::Run(s) if s.args.iter().any(|arg| arg.contains("artisan")))),
+        "no artisan config:clear step"
+    );
+}
+
+#[test]
+fn nextjs_plan_copies_compose_and_dockerfile() {
+    let steps = next_plan();
+    let cp: Vec<&generate::Step> = steps
+        .iter()
+        .filter_map(|a| match a {
+            Action::Run(s) if s.program == "cp" => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cp.len(), 1);
+    assert_eq!(
+        cp[0].args,
+        vec![
+            "/home/amolw/docker/docker/nextjs/docker-compose.yml",
+            "/home/amolw/docker/docker/nextjs/Dockerfile",
+            "/home/amolw/personal/ztest",
+        ]
+    );
+}
+
+#[test]
+fn nextjs_infra_check_is_docker_only() {
+    let steps = next_plan();
+    // No dev-network/containers script (that is Laravel's shared infra).
+    assert!(steps.iter().all(|a| !matches!(a, Action::Run(s) if s.program == "sh")));
+    assert!(steps.iter().any(|a| matches!(a,
+        Action::Run(s) if s.program == "docker" && s.args == ["ps", "--format", "{{.Names}}"]
+    )));
+}
+
+#[test]
+fn nextjs_plan_writes_prod_and_dev_vhosts() {
+    let steps = next_plan();
+    let vhosts: Vec<&generate::Step> = steps
+        .iter()
+        .filter_map(|a| match a {
+            Action::Run(s) if s.program == "tee" => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vhosts.len(), 2);
+
+    let prod = vhosts[0].stdin.clone().expect("prod vhost stdin");
+    assert_eq!(vhosts[0].args[0], "/etc/nginx/sites-available/ztest.amolw.fyi.conf");
+    assert!(prod.contains("server_name ztest.amolw.fyi;"));
+    assert!(prod.contains("proxy_pass http://127.0.0.1:9111;"));
+    assert!(prod.contains("proxy_buffering off;"));
+    assert!(prod.contains("proxy_read_timeout 300s;"));
+    // Dev vhost is the only one carrying the HMR websocket headers.
+    assert!(!prod.contains("Upgrade $http_upgrade;"));
+
+    let dev = vhosts[1].stdin.clone().expect("dev vhost stdin");
+    assert_eq!(vhosts[1].args[0], "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf");
+    assert!(dev.contains("server_name ztest-dev.amolw.fyi;"));
+    assert!(dev.contains("proxy_pass http://127.0.0.1:9112;"));
+    assert!(dev.contains("proxy_set_header Upgrade $http_upgrade;"));
+    assert!(dev.contains("proxy_set_header Connection $connection_upgrade;"));
+}
+
+#[test]
+fn nextjs_privileged_step_order() {
+    let steps = next_plan();
+    let sudo_programs: Vec<&str> = steps
+        .iter()
+        .filter_map(|a| match a {
+            Action::Run(s) if s.sudo => Some(s.program.as_str()),
+            _ => None,
+        })
+        .collect();
+    // Two vhosts written, both enabled, then test + reload.
+    assert_eq!(
+        sudo_programs,
+        vec!["tee", "tee", "ln", "ln", "nginx", "systemctl"]
+    );
+}
+
+#[test]
+fn nextjs_env_updates_are_minimal() {
+    let (_, aws) = keys();
+    let a = nextjs_answers();
+    let updates = generate::env_updates(&a, "dbpw", &aws, "redispw");
+    let keys: Vec<&str> = updates.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["UID", "GID", "APP_PORT", "APP_DEV_PORT", "APP_URL", "NEXT_TELEMETRY_DISABLED"]
+    );
+    let value = |k: &str| {
+        updates
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("APP_PORT"), "9111");
+    assert_eq!(value("APP_DEV_PORT"), "9112");
+    assert_eq!(value("APP_URL"), "https://ztest.amolw.fyi");
+    assert_eq!(value("NEXT_TELEMETRY_DISABLED"), "1");
 }

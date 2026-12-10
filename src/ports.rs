@@ -19,6 +19,26 @@ pub fn nearest_free(taken: &BTreeSet<u16>, exclude: &[u16], n: usize) -> Vec<u16
         .collect()
 }
 
+/// Options for the interactive port prompt. The project's own port comes
+/// first when it is still free — kept even outside PORT_MIN..=PORT_MAX, so
+/// manually provisioned projects (e.g. one on 3000) can keep it — followed
+/// by the nearest free in-range ports.
+pub fn prompt_options(taken: &BTreeSet<u16>, exclude: &[u16], own: Option<u16>) -> Vec<u16> {
+    let mut options = Vec::new();
+    if let Some(p) = own
+        && !taken.contains(&p)
+        && !exclude.contains(&p)
+    {
+        options.push(p);
+    }
+    for p in nearest_free(taken, exclude, PORT_CHOICES) {
+        if !options.contains(&p) {
+            options.push(p);
+        }
+    }
+    options
+}
+
 /// Listening ports parsed from `ss -tlnH` output (4th column = local address).
 pub fn parse_ss_ports(output: &str) -> BTreeSet<u16> {
     output
@@ -52,7 +72,7 @@ pub fn parse_env_claims(content: &str) -> BTreeSet<u16> {
         if line.starts_with('#') {
             continue;
         }
-        for key in ["APP_PORT", "VITE_PORT"] {
+        for key in ["APP_PORT", "VITE_PORT", "APP_DEV_PORT"] {
             if let Some(v) = line.strip_prefix(&format!("{key}="))
                 && let Ok(p) = v.trim().trim_matches('"').parse::<u16>() {
                     ports.insert(p);

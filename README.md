@@ -1,22 +1,34 @@
 # homelab-dev
 
-Interactive CLI that provisions a per-project Laravel stack on the homelab
+Interactive CLI that provisions a per-project stack on the homelab
 dev server: docker compose files, edge nginx vhost, database, and a
 bucket-scoped RustFS (S3) key — the automated version of
-`~/docker/docker/laravel/instruction.md`.
+`~/docker/docker/laravel/instruction.md`. Laravel projects get the full
+treatment; Next.js projects get a minimal stack (templates + edge vhosts +
+.env, no database/S3).
 
 ## What it does
 
-Run it from inside an existing Laravel project (`laravel new` first). It
-prompts for the project name (defaults to the folder name), the database
-flavor (MariaDB / PostgreSQL) and the two published ports, then:
+Run it from inside an existing project (`laravel new` / `create-next-app`
+first). The stack is detected from the project layout — `artisan` means
+Laravel, `next.config.*` or a `package.json` depending on `next` means
+Next.js — and `--next` / `--laravel` override it. It prompts for the
+project name (defaults to the folder name), the database flavor (Laravel
+only: MariaDB / PostgreSQL) and the two published ports, then:
 
 - Picks free host ports in **9100–9999**, showing the **5 nearest available**
-  for `APP_PORT` and `VITE_PORT`; press Enter to take the first one. A
-  project's own ports are offered back on re-runs, and ports claimed by
-  other projects (running or stopped) are never handed out.
-- Copies `docker-compose.<flavor>.yml` (as `docker-compose.yml`), `nginx/`
-  and `php/` from `~/docker/docker/laravel/` into the project.
+  for `APP_PORT` and the dev-server port (`VITE_PORT` for Laravel,
+  `APP_DEV_PORT` for Next.js); press Enter to take the first one. A
+  project's own ports are offered back on re-runs — **kept even when they
+  lie outside 9100–9999** (a manually provisioned project on 3000 stays on
+  3000) — and ports claimed by other projects (running or stopped) are
+  never handed out.
+- Copies the stack templates from `~/docker/docker/<laravel|nextjs>/`:
+  compose file always, plus `nginx/` + `php/` for Laravel or the
+  `Dockerfile` for Next.js.
+
+### Laravel-specific steps
+
 - Creates the database + `<dbname>_user` by driving
   `~/docker/services/create-<flavor>-db.sh` non-interactively; the
   generated password is captured (never echoed) and written to `.env`.
@@ -24,10 +36,11 @@ flavor (MariaDB / PostgreSQL) and the two published ports, then:
   with random 64-hex keys, and a **bucket-scoped** policy (`s3:*` on that
   bucket only) — driven with `mc`, which the tool downloads to
   `~/.local/bin` on first use (with confirmation).
-- Rewrites the project `.env`: every key it owns is **replaced in place**
-  and later duplicates are removed (phpdotenv is immutable — first
-  occurrence wins, so the append-style footgun is fixed), with a backup in
-  `.env.bak`. `REDIS_PASSWORD` comes from `~/docker/.env`;
+- Rewrites the project `.env` with the Laravel key set (DB, redis,
+  mailpit, S3, Vite): every key it owns is **replaced in place** and later
+  duplicates are removed (phpdotenv is immutable — first occurrence wins,
+  so the append-style footgun is fixed), with a backup in `.env.bak`.
+  `REDIS_PASSWORD` comes from `~/docker/.env`;
   `REDIS_PREFIX`/bucket/db names are derived from the project name.
   `UID`/`GID` are pinned to the invoking user so the unprivileged compose
   stack matches file ownership (a shell's `UID`/`GID` are not exported,
@@ -38,51 +51,76 @@ flavor (MariaDB / PostgreSQL) and the two published ports, then:
   `VITE_PORT`), enables it, runs `nginx -t` and reloads nginx (sudo).
 - Runs `docker compose up -d --build`, `php artisan config:clear`, and a
   final `curl` check against `https://<name>.amolw.fyi`.
-- Failures don't abort the run — all steps execute and a summary of failed
-  steps (with their captured output) is shown at the end. Every step is
-  idempotent, so fixing a failure and re-running is safe.
+
+### Next.js-specific steps
+
+- Rewrites the project `.env` with the **minimal** key set: `UID`, `GID`,
+  `APP_PORT`, `APP_DEV_PORT`, `APP_URL`, `NEXT_TELEMETRY_DISABLED` — no
+  database, redis, mailpit or S3 provisioning (Next.js apps bring their
+  own persistence). Same in-place upsert + `.env.bak` backup as Laravel.
+- Writes **two** edge vhosts and enables both:
+  `<name>.amolw.fyi` → `127.0.0.1:APP_PORT` (prod `web` container,
+  `proxy_buffering off` so RSC streaming works) and
+  `<name>-dev.amolw.fyi` → `127.0.0.1:APP_DEV_PORT` (`dev` compose
+  profile, with the websocket upgrade headers Turbopack HMR needs),
+  then `nginx -t` + reload (sudo).
+- Runs `docker compose up -d --build` (the `dev` service is
+  profile-gated) and a final `curl` check against `https://<name>.amolw.fyi`.
+
+Both stacks: failures don't abort the run — all steps execute and a summary
+of failed steps (with their captured output) is shown at the end. Every
+step is idempotent, so fixing a failure and re-running is safe.
 
 The domain is fixed: `<name>.amolw.fyi` (wildcard DNS + wildcard Let's
 Encrypt cert already exist on the edge). No certificates are managed here —
 see `~/docker` `install.sh tls`.
 
-Not automated (printed as follow-ups instead): the `vite.config.js` HMR
-snippet, the `bootstrap/app.php` `trustProxies` tweak, and
-`composer require league/flysystem-aws-s3-v3` (suggested only when
-`composer.json` lacks it).
+Not automated (printed as follow-ups instead): for Laravel, the
+`vite.config.js` HMR snippet, the `bootstrap/app.php` `trustProxies` tweak,
+and `composer require league/flysystem-aws-s3-v3` (suggested only when
+`composer.json` lacks it); for Next.js, the
+`allowedDevOrigins: ["<name>-dev.amolw.fyi"]` + `output: "standalone"`
+entries in `next.config.ts` and the `npm run dev` / `dev:logs` / `dev:down`
+profile scripts (see `~/personal/znext` for a provisioned example).
 
 ## Usage
 
 ```bash
-cd ~/personal/<project>     # a Laravel project root (artisan must exist)
+cd ~/personal/<project>     # a Laravel or Next.js project root
 homelab-dev                 # interactive prompts, dry run
 homelab-dev -y              # interactive prompts, execute
 homelab-dev <name>          # non-interactive defaults, dry run
 homelab-dev <name> -y       # non-interactive, execute
-homelab-dev <name> --pgsql -y   # same, with PostgreSQL
+homelab-dev <name> --pgsql -y   # same, with PostgreSQL (Laravel only)
+homelab-dev <name> --next -y    # force the Next.js stack
 ```
 
-Non-interactive defaults: MariaDB, the project's current ports if still
-free, otherwise the nearest free ports.
+Non-interactive defaults: MariaDB for Laravel; the project's current ports
+if still free (any range), otherwise the nearest free ports.
 
 Options:
 
-| Flag          | Effect                                            |
-| ------------- | ------------------------------------------------- |
-| `-y`, `--yes` | Execute instead of printing a dry run             |
-| `--pgsql`     | PostgreSQL stack (non-interactive mode only)      |
+| Flag             | Effect                                            |
+| ---------------- | ------------------------------------------------- |
+| `-y`, `--yes`    | Execute instead of printing a dry run             |
+| `--pgsql`        | PostgreSQL stack (non-interactive Laravel only)   |
+| `--next`         | Force the Next.js stack (overrides detection)     |
+| `--laravel`      | Force the Laravel stack (overrides detection)     |
 
 Prerequisites: the shared infra from `~/docker` (`install.sh services` +
-the `dev` docker network), sudo rights for the nginx steps, and `curl`.
-The `mc` client is downloaded on first use when missing.
+the `dev` docker network) for Laravel, sudo rights for the nginx steps, and
+`curl`. The `mc` client is downloaded on first use when missing (Laravel
+only). Next.js stacks need `~/docker/docker/nextjs/` (`docker-compose.yml`,
+`Dockerfile`) and only require docker itself.
 
 ## Port selection
 
 Free = not a live TCP listener, not published by any container, and not
-claimed as `APP_PORT`/`VITE_PORT` in any `~/personal/*/.env`. The prompt
-lists the 5 free ports closest to 9100 with the cursor on the first
-(Enter = default); on a re-run the cursor starts on the project's own port
-when it is still free, so ports stay stable.
+claimed as `APP_PORT`/`VITE_PORT`/`APP_DEV_PORT` in any `~/personal/*/.env`.
+The prompt lists the 5 free ports closest to 9100 with the cursor on the
+first (Enter = default); on a re-run the cursor starts on the project's own
+port when it is still free, so ports stay stable — and an own port outside
+9100–9999 is offered back first rather than being silently reassigned.
 
 ## Secrets
 
