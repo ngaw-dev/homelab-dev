@@ -343,6 +343,18 @@ server {
         .replace("__VITE_PORT__", &a.vite_port.to_string())
 }
 
+/// Host uid/gid of the running process. The stack templates run every
+/// service as `${UID:-1000}:${GID:-1000}`; compose interpolates from the
+/// project `.env` (the shell's UID/GID are not exported), so the tool pins
+/// them to the invoking user. Falls back to the compose defaults.
+fn host_uid_gid() -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self") {
+        Ok(md) => (md.uid(), md.gid()),
+        Err(_) => (1000, 1000),
+    }
+}
+
 /// The .env keys this tool owns, with the values filled in at call time
 /// (db password is captured from the script run, AWS keys are generated).
 ///
@@ -355,7 +367,12 @@ pub fn env_updates(
     aws: &rustfs::Keys,
     redis_password: &str,
 ) -> Vec<(String, String)> {
+    let (uid, gid) = host_uid_gid();
     vec![
+        // Compose stack user: unprivileged, matching the invoking user's
+        // file ownership (see the templates' `user: "${UID:-1000}:..."`).
+        ("UID".into(), uid.to_string()),
+        ("GID".into(), gid.to_string()),
         ("APP_PORT".into(), a.app_port.to_string()),
         ("VITE_PORT".into(), a.vite_port.to_string()),
         ("APP_URL".into(), a.app_url()),
@@ -393,5 +410,7 @@ pub fn env_updates(
         ("AWS_BUCKET".into(), a.bucket()),
         ("AWS_ENDPOINT".into(), "http://rustfs:9000".into()),
         ("AWS_USE_PATH_STYLE_ENDPOINT".into(), "true".into()),
+        // Vite dev server (node service) — expanded by phpdotenv on load.
+        ("VITE_DEV_SERVER_URL".into(), "http://localhost:${VITE_PORT}".into()),
     ]
 }

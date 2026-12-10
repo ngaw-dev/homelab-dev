@@ -506,6 +506,10 @@ fn print_followups(a: &Answers) {
     );
     println!(
         "     {}",
+        "docker compose down   # also lets Vite remove public/hot".bright_blue()
+    );
+    println!(
+        "     {}",
         "docker compose run --rm --no-deps -u root --entrypoint sh node -c 'chown -R 1000:1000 storage bootstrap/cache node_modules public package-lock.json'"
             .bright_blue()
     );

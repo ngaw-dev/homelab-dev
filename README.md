@@ -29,6 +29,10 @@ flavor (MariaDB / PostgreSQL) and the two published ports, then:
   occurrence wins, so the append-style footgun is fixed), with a backup in
   `.env.bak`. `REDIS_PASSWORD` comes from `~/docker/.env`;
   `REDIS_PREFIX`/bucket/db names are derived from the project name.
+  `UID`/`GID` are pinned to the invoking user so the unprivileged compose
+  stack matches file ownership (a shell's `UID`/`GID` are not exported,
+  so compose would otherwise silently fall back to 1000:1000);
+  `VITE_DEV_SERVER_URL` is derived from `VITE_PORT`.
 - Writes `/etc/nginx/sites-available/<name>.amolw.fyi.conf` (HTTP redirect,
   HTTPS reverse proxy to `127.0.0.1:APP_PORT`, Vite dev-server location on
   `VITE_PORT`), enables it, runs `nginx -t` and reloads nginx (sudo).

@@ -338,6 +338,10 @@ fn env_updates_fill_every_key() {
     assert_eq!(value("APP_PORT"), "9111");
     assert_eq!(value("VITE_PORT"), "9112");
     assert_eq!(value("APP_URL"), "https://ztest.amolw.fyi");
+    // UID/GID pinned to the invoking user (numeric, non-empty).
+    assert!(value("UID").parse::<u32>().is_ok(), "UID={:?}", value("UID"));
+    assert!(value("GID").parse::<u32>().is_ok(), "GID={:?}", value("GID"));
+    assert_eq!(value("VITE_DEV_SERVER_URL"), "http://localhost:${VITE_PORT}");
     assert_eq!(value("DB_CONNECTION"), "mysql");
     assert_eq!(value("DB_HOST"), "mariadb");
     assert_eq!(value("DB_PORT"), "3306");
