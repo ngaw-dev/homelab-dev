@@ -1,6 +1,6 @@
 [package]
 name = "homelab-dev"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Interactive CLI that provisions a per-project Laravel stack (compose, edge vhost, database, RustFS bucket) on the homelab dev server"
 license = "MIT"
@@ -12,3 +12,4 @@ anyhow = "1"
 inquire = { version = "0.7", default-features = false, features = ["crossterm"] }
 owo-colors = "4"
 rand = "0.9"
+serde_json = { version = "1", features = ["preserve_order"] }

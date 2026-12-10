@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use homelab_dev::ports::{
-    nearest_free, parse_docker_ports, parse_env_claims, parse_ss_ports, prompt_options,
-    PORT_CHOICES, PORT_MAX, PORT_MIN,
+    PORT_CHOICES, PORT_MAX, PORT_MIN, nearest_free, parse_docker_ports, parse_env_claims,
+    parse_ss_ports, prompt_options,
 };
 
 #[test]

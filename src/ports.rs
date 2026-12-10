@@ -56,9 +56,10 @@ pub fn parse_docker_ports(output: &str) -> BTreeSet<u16> {
     for token in output.split([',', ' ']) {
         if let Some((host, _)) = token.split_once("->")
             && let Some(p) = host.rsplit(':').next()
-                && let Ok(p) = p.parse::<u16>() {
-                    ports.insert(p);
-                }
+            && let Ok(p) = p.parse::<u16>()
+        {
+            ports.insert(p);
+        }
     }
     ports
 }
@@ -74,9 +75,10 @@ pub fn parse_env_claims(content: &str) -> BTreeSet<u16> {
         }
         for key in ["APP_PORT", "VITE_PORT", "APP_DEV_PORT"] {
             if let Some(v) = line.strip_prefix(&format!("{key}="))
-                && let Ok(p) = v.trim().trim_matches('"').parse::<u16>() {
-                    ports.insert(p);
-                }
+                && let Ok(p) = v.trim().trim_matches('"').parse::<u16>()
+            {
+                ports.insert(p);
+            }
         }
     }
     ports

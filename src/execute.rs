@@ -49,12 +49,13 @@ pub fn run_step(step: &Step, mask: &[String]) -> std::result::Result<String, Fai
     };
 
     if let Some(payload) = &step.stdin
-        && let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(payload.as_bytes())
-                .and_then(|_| stdin.flush())
-                .ok();
-        }
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(payload.as_bytes())
+            .and_then(|_| stdin.flush())
+            .ok();
+    }
     drop(child.stdin.take());
 
     let output = match child.wait_with_output() {
@@ -114,7 +115,10 @@ pub fn describe_step_masked(step: &Step, mask: &[String]) -> String {
     line.push_str(&shell_join(&step.args));
     if !step.env.is_empty() {
         let names: Vec<&str> = step.env.iter().map(|(k, _)| k.as_str()).collect();
-        line.push_str(&format!(" {}", format!("(env: {})", names.join(",")).dimmed()));
+        line.push_str(&format!(
+            " {}",
+            format!("(env: {})", names.join(",")).dimmed()
+        ));
     }
     if let Some(payload) = &step.stdin {
         line.push_str(&format!(

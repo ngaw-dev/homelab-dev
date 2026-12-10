@@ -31,6 +31,12 @@ impl Step {
             env: Vec::new(),
         }
     }
+
+    /// Builder: run the command in a working directory.
+    fn with_cwd(mut self, cwd: String) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
 }
 
 /// A planned action. Most of the plan is static shell steps; the dynamic
@@ -48,16 +54,22 @@ pub enum Action {
     PolicyFile { path: String, content: String },
     /// Backup and rewrite the project `.env` with the computed values.
     WriteEnv,
+    /// Apply the stack's app-code tweaks (formerly manual follow-ups):
+    /// Next.js — next.config.* + package.json dev scripts; Laravel —
+    /// vite.config.js HMR block + bootstrap/app.php trustProxies.
+    /// Idempotent; each file backed up to `<path>.bak`.
+    PatchTweaks,
 }
 
 /// The full provisioning plan, in execution order. Laravel stacks get the
 /// database + RustFS provisioning (needs `secrets`); Next.js stacks are
 /// minimal — templates, edge vhosts, .env, compose up.
-pub fn build_plan(
-    a: &Answers,
-    secrets: Option<(&rustfs::RootKeys, &rustfs::Keys)>,
-) -> Vec<Action> {
-    let tmp = std::env::temp_dir().display().to_string().trim_end_matches('/').to_string();
+pub fn build_plan(a: &Answers, secrets: Option<(&rustfs::RootKeys, &rustfs::Keys)>) -> Vec<Action> {
+    let tmp = std::env::temp_dir()
+        .display()
+        .to_string()
+        .trim_end_matches('/')
+        .to_string();
     // Isolated mc config so the tool never touches the user's ~/.mc.
     let mc_dir = format!("{tmp}/homelab-dev-mc-{}", std::process::id());
     let policy_path = format!("{tmp}/homelab-dev-policy-{}.json", a.project);
@@ -113,11 +125,21 @@ pub fn build_plan(
         }
     }
 
+    // App-code tweaks (output/allowedDevOrigins + dev scripts, Vite HMR
+    // block, trustProxies) land before anything builds or boots: the
+    // Next.js builder needs `output: "standalone"` and the dev container
+    // needs the `dev:server` script.
+    plan.push(Action::PatchTweaks);
+
     // Database + user via the existing helper script (single source of
     // truth); its output is captured to fill .env.
     if a.stack == Stack::Laravel {
         plan.push(Action::Db(Step::plain(
-            &format!("Create {} database + user {}", a.db_flavor().label(), a.dbname()),
+            &format!(
+                "Create {} database + user {}",
+                a.db_flavor().label(),
+                a.dbname()
+            ),
             "🗃️",
             "bash",
             vec![a.script_path(), a.dbname()],
@@ -248,7 +270,11 @@ pub fn build_plan(
             description: "Enable site".into(),
             icon: "🔗",
             program: "ln".into(),
-            args: vec!["-sfn".into(), path.to_string(), "/etc/nginx/sites-enabled/".into()],
+            args: vec![
+                "-sfn".into(),
+                path.to_string(),
+                "/etc/nginx/sites-enabled/".into(),
+            ],
             stdin: None,
             sudo: true,
             cwd: None,
@@ -306,6 +332,62 @@ pub fn build_plan(
             cwd: Some(a.project_dir.clone()),
             env: Vec::new(),
         }));
+
+        // FILESYSTEM_DISK=s3 needs the flysystem S3 adapter; only installed
+        // when composer.json does not already require it (re-runs skip this).
+        let composer =
+            std::fs::read_to_string(format!("{}/composer.json", a.project_dir)).unwrap_or_default();
+        if !composer.contains("league/flysystem-aws-s3-v3") {
+            plan.push(Action::Run(
+                Step::plain(
+                    "Install the S3 flysystem adapter (composer)",
+                    "📦",
+                    "docker",
+                    vec![
+                        "compose".into(),
+                        "exec".into(),
+                        "-T".into(),
+                        "app".into(),
+                        "composer".into(),
+                        "require".into(),
+                        "league/flysystem-aws-s3-v3".into(),
+                        "--no-interaction".into(),
+                    ],
+                )
+                .with_cwd(a.project_dir.clone()),
+            ));
+        }
+
+        // A prior root-run leaves storage/cache/node_modules root-owned and
+        // the unprivileged stack then fails to write. No-op when everything
+        // is already owned by the stack user.
+        let (uid, gid) = host_uid_gid();
+        let fix = format!(
+            "find storage bootstrap/cache node_modules public -user 0 2>/dev/null | head -n 1 \
+             | grep -q . && chown -R {uid}:{gid} storage bootstrap/cache node_modules public package-lock.json \
+             || true"
+        );
+        plan.push(Action::Run(
+            Step::plain(
+                "Hand root-owned files back to the stack user (when any)",
+                "🔧",
+                "docker",
+                vec![
+                    "compose".into(),
+                    "run".into(),
+                    "--rm".into(),
+                    "--no-deps".into(),
+                    "-u".into(),
+                    "root".into(),
+                    "--entrypoint".into(),
+                    "sh".into(),
+                    "node".into(),
+                    "-c".into(),
+                    fix,
+                ],
+            )
+            .with_cwd(a.project_dir.clone()),
+        ));
     }
     plan.push(Action::Run(Step::plain(
         &format!("Verify {} (expect 200)", a.app_url()),
@@ -349,7 +431,12 @@ fn infra_check_step(a: &Answers) -> Step {
         "echo infra ok",
     ]
     .join("\n");
-    Step::plain("Check shared infra (dev network, containers)", "🩺", "sh", vec!["-c".into(), script])
+    Step::plain(
+        "Check shared infra (dev network, containers)",
+        "🩺",
+        "sh",
+        vec!["-c".into(), script],
+    )
 }
 
 /// Edge nginx vhost for the project: HTTP redirect + HTTPS reverse proxy to
@@ -569,6 +656,9 @@ fn laravel_env_updates(
         ("AWS_ENDPOINT".into(), "http://rustfs:9000".into()),
         ("AWS_USE_PATH_STYLE_ENDPOINT".into(), "true".into()),
         // Vite dev server (node service) — expanded by phpdotenv on load.
-        ("VITE_DEV_SERVER_URL".into(), "http://localhost:${VITE_PORT}".into()),
+        (
+            "VITE_DEV_SERVER_URL".into(),
+            "http://localhost:${VITE_PORT}".into(),
+        ),
     ]
 }

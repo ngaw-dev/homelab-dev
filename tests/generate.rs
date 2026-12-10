@@ -1,4 +1,4 @@
-use homelab_dev::config::{self, validate_project, Answers, DbFlavor, Stack};
+use homelab_dev::config::{self, Answers, DbFlavor, Stack, validate_project};
 use homelab_dev::execute;
 use homelab_dev::generate::{self, Action};
 use homelab_dev::rustfs;
@@ -74,15 +74,15 @@ fn fqn_and_derived_names() {
         a.vhost_path(),
         "/etc/nginx/sites-available/ztest.amolw.fyi.conf"
     );
-    assert_eq!(
-        a.templates_dir(),
-        "/home/amolw/docker/docker/laravel"
-    );
+    assert_eq!(a.templates_dir(), "/home/amolw/docker/docker/laravel");
 
     let next = nextjs_answers();
     assert_eq!(next.dev_fqn(), "ztest-dev.amolw.fyi");
     assert_eq!(next.dev_port_key(), "APP_DEV_PORT");
-    assert_eq!(next.vhost_dev_path(), "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf");
+    assert_eq!(
+        next.vhost_dev_path(),
+        "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf"
+    );
     assert_eq!(next.templates_dir(), "/home/amolw/docker/docker/nextjs");
 
     let mut hyphenated = laravel_answers();
@@ -106,31 +106,48 @@ fn detect_stack_from_project_layout() {
     assert_eq!(config::detect_stack(&dir.display().to_string()), None);
 
     touch("artisan");
-    assert_eq!(config::detect_stack(&dir.display().to_string()), Some(Stack::Laravel));
+    assert_eq!(
+        config::detect_stack(&dir.display().to_string()),
+        Some(Stack::Laravel)
+    );
     fs::remove_file(dir.join("artisan")).unwrap();
 
     touch("next.config.ts");
-    assert_eq!(config::detect_stack(&dir.display().to_string()), Some(Stack::Nextjs));
+    assert_eq!(
+        config::detect_stack(&dir.display().to_string()),
+        Some(Stack::Nextjs)
+    );
     fs::remove_file(dir.join("next.config.ts")).unwrap();
 
     touch("package.json");
     assert_eq!(config::detect_stack(&dir.display().to_string()), None);
-    fs::write(dir.join("package.json"), r#"{"dependencies": {"next": "16.5.1"}}"#).unwrap();
-    assert_eq!(config::detect_stack(&dir.display().to_string()), Some(Stack::Nextjs));
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies": {"next": "16.5.1"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config::detect_stack(&dir.display().to_string()),
+        Some(Stack::Nextjs)
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn validate_project_rules() {
     for ok in ["ztest", "my-app", "abc123", "a".repeat(63).as_str()] {
-        assert_eq!(validate_project(ok), inquire::validator::Validation::Valid, "{ok}");
+        assert_eq!(
+            validate_project(ok),
+            inquire::validator::Validation::Valid,
+            "{ok}"
+        );
     }
     for bad in [
-        "", "ab",                       // too short
-        "-abc", "9abc",                 // bad start
-        "abc-",                         // bad end
-        "MyApp", "my_app", "my.app",    // bad chars
-        "a b",                          // space
+        "", "ab", // too short
+        "-abc", "9abc", // bad start
+        "abc-", // bad end
+        "MyApp", "my_app", "my.app", // bad chars
+        "a b",    // space
     ] {
         assert_ne!(
             validate_project(bad),
@@ -233,10 +250,7 @@ fn db_step_runs_script_with_dbname() {
     assert_eq!(db.program, "bash");
     assert_eq!(
         db.args,
-        vec![
-            "/home/amolw/docker/services/create-mariadb-db.sh",
-            "ztest"
-        ]
+        vec!["/home/amolw/docker/services/create-mariadb-db.sh", "ztest"]
     );
 }
 
@@ -254,10 +268,11 @@ fn mc_steps_are_scoped_to_project_bucket() {
 
     // Isolated MC_CONFIG_DIR, never the user's ~/.mc.
     for s in &mc {
-        assert!(s
-            .env
-            .iter()
-            .any(|(k, v)| k == "MC_CONFIG_DIR" && v.contains("homelab-dev-mc-")));
+        assert!(
+            s.env
+                .iter()
+                .any(|(k, v)| k == "MC_CONFIG_DIR" && v.contains("homelab-dev-mc-"))
+        );
     }
 
     assert_eq!(mc[0].args[0], "alias");
@@ -271,7 +286,10 @@ fn mc_steps_are_scoped_to_project_bucket() {
     assert_eq!(&mc[1].args[1], "--ignore-existing");
     assert_eq!(&mc[1].args[2], "homelab-dev/ztest");
 
-    assert_eq!(&mc[2].args[..4], &["admin", "policy", "create", "homelab-dev"]);
+    assert_eq!(
+        &mc[2].args[..4],
+        &["admin", "policy", "create", "homelab-dev"]
+    );
     assert_eq!(&mc[2].args[4], "ztest-rw");
     assert!(mc[2].args[5].ends_with("homelab-dev-policy-ztest.json"));
 
@@ -279,7 +297,10 @@ fn mc_steps_are_scoped_to_project_bucket() {
     assert_eq!(&mc[3].args[4], "projaccess");
     assert_eq!(&mc[3].args[5], "projsecret");
 
-    assert_eq!(&mc[4].args[..5], &["admin", "policy", "attach", "homelab-dev", "ztest-rw"]);
+    assert_eq!(
+        &mc[4].args[..5],
+        &["admin", "policy", "attach", "homelab-dev", "ztest-rw"]
+    );
     assert_eq!(&mc[4].args[6], "projaccess");
 }
 
@@ -304,9 +325,8 @@ fn secrets_are_masked_in_describe() {
 #[test]
 fn write_env_precedes_vhost_which_precedes_compose_up() {
     let steps = plan();
-    let position = |pred: &dyn Fn(&Action) -> bool| {
-        steps.iter().position(pred).expect("action found")
-    };
+    let position =
+        |pred: &dyn Fn(&Action) -> bool| steps.iter().position(pred).expect("action found");
     let write_env = position(&|a| matches!(a, Action::WriteEnv));
     let vhost = position(&|a| matches!(a, Action::Run(s) if s.program == "tee"));
     let up = position(&|a| matches!(a, Action::Run(s) if s.args.contains(&"up".to_string())));
@@ -392,9 +412,20 @@ fn env_updates_fill_every_key() {
     assert_eq!(value("VITE_PORT"), "9112");
     assert_eq!(value("APP_URL"), "https://ztest.amolw.fyi");
     // UID/GID pinned to the invoking user (numeric, non-empty).
-    assert!(value("UID").parse::<u32>().is_ok(), "UID={:?}", value("UID"));
-    assert!(value("GID").parse::<u32>().is_ok(), "GID={:?}", value("GID"));
-    assert_eq!(value("VITE_DEV_SERVER_URL"), "http://localhost:${VITE_PORT}");
+    assert!(
+        value("UID").parse::<u32>().is_ok(),
+        "UID={:?}",
+        value("UID")
+    );
+    assert!(
+        value("GID").parse::<u32>().is_ok(),
+        "GID={:?}",
+        value("GID")
+    );
+    assert_eq!(
+        value("VITE_DEV_SERVER_URL"),
+        "http://localhost:${VITE_PORT}"
+    );
     assert_eq!(value("DB_CONNECTION"), "mysql");
     assert_eq!(value("DB_HOST"), "mariadb");
     assert_eq!(value("DB_PORT"), "3306");
@@ -461,7 +492,11 @@ fn mc_release_url_matches_arch() {
     let url = rustfs::mc_release_url("x86_64").unwrap();
     assert!(url.contains("mc.linux-amd64."));
     assert!(url.ends_with(rustfs::MC_RELEASE));
-    assert!(rustfs::mc_release_url("aarch64").unwrap().contains("linux-arm64"));
+    assert!(
+        rustfs::mc_release_url("aarch64")
+            .unwrap()
+            .contains("linux-arm64")
+    );
     assert!(rustfs::mc_release_url("sparc").is_none());
 }
 
@@ -485,7 +520,9 @@ fn nextjs_plan_has_no_db_or_rustfs_steps() {
         "no database step"
     );
     assert!(
-        steps.iter().all(|a| !matches!(a, Action::EnsureMc | Action::PolicyFile { .. })),
+        steps
+            .iter()
+            .all(|a| !matches!(a, Action::EnsureMc | Action::PolicyFile { .. })),
         "no mc bootstrap or policy step"
     );
     assert!(
@@ -495,9 +532,9 @@ fn nextjs_plan_has_no_db_or_rustfs_steps() {
         "no mc steps"
     );
     assert!(
-        steps
-            .iter()
-            .all(|a| !matches!(a, Action::Run(s) if s.args.iter().any(|arg| arg.contains("artisan")))),
+        steps.iter().all(
+            |a| !matches!(a, Action::Run(s) if s.args.iter().any(|arg| arg.contains("artisan")))
+        ),
         "no artisan config:clear step"
     );
 }
@@ -527,7 +564,11 @@ fn nextjs_plan_copies_compose_and_dockerfile() {
 fn nextjs_infra_check_is_docker_only() {
     let steps = next_plan();
     // No dev-network/containers script (that is Laravel's shared infra).
-    assert!(steps.iter().all(|a| !matches!(a, Action::Run(s) if s.program == "sh")));
+    assert!(
+        steps
+            .iter()
+            .all(|a| !matches!(a, Action::Run(s) if s.program == "sh"))
+    );
     assert!(steps.iter().any(|a| matches!(a,
         Action::Run(s) if s.program == "docker" && s.args == ["ps", "--format", "{{.Names}}"]
     )));
@@ -546,7 +587,10 @@ fn nextjs_plan_writes_prod_and_dev_vhosts() {
     assert_eq!(vhosts.len(), 2);
 
     let prod = vhosts[0].stdin.clone().expect("prod vhost stdin");
-    assert_eq!(vhosts[0].args[0], "/etc/nginx/sites-available/ztest.amolw.fyi.conf");
+    assert_eq!(
+        vhosts[0].args[0],
+        "/etc/nginx/sites-available/ztest.amolw.fyi.conf"
+    );
     assert!(prod.contains("server_name ztest.amolw.fyi;"));
     assert!(prod.contains("proxy_pass http://127.0.0.1:9111;"));
     assert!(prod.contains("proxy_buffering off;"));
@@ -555,7 +599,10 @@ fn nextjs_plan_writes_prod_and_dev_vhosts() {
     assert!(!prod.contains("Upgrade $http_upgrade;"));
 
     let dev = vhosts[1].stdin.clone().expect("dev vhost stdin");
-    assert_eq!(vhosts[1].args[0], "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf");
+    assert_eq!(
+        vhosts[1].args[0],
+        "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf"
+    );
     assert!(dev.contains("server_name ztest-dev.amolw.fyi;"));
     assert!(dev.contains("proxy_pass http://127.0.0.1:9112;"));
     assert!(dev.contains("proxy_set_header Upgrade $http_upgrade;"));
@@ -587,7 +634,14 @@ fn nextjs_env_updates_are_minimal() {
     let keys: Vec<&str> = updates.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         keys,
-        vec!["UID", "GID", "APP_PORT", "APP_DEV_PORT", "APP_URL", "NEXT_TELEMETRY_DISABLED"]
+        vec![
+            "UID",
+            "GID",
+            "APP_PORT",
+            "APP_DEV_PORT",
+            "APP_URL",
+            "NEXT_TELEMETRY_DISABLED"
+        ]
     );
     let value = |k: &str| {
         updates

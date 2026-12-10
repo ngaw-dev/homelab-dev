@@ -75,13 +75,23 @@ The domain is fixed: `<name>.amolw.fyi` (wildcard DNS + wildcard Let's
 Encrypt cert already exist on the edge). No certificates are managed here —
 see `~/docker` `install.sh tls`.
 
-Not automated (printed as follow-ups instead): for Laravel, the
-`vite.config.js` HMR snippet, the `bootstrap/app.php` `trustProxies` tweak,
-and `composer require league/flysystem-aws-s3-v3` (suggested only when
-`composer.json` lacks it); for Next.js, the
-`allowedDevOrigins: ["<name>-dev.amolw.fyi"]` + `output: "standalone"`
-entries in `next.config.ts` and the `npm run dev` / `dev:logs` / `dev:down`
-profile scripts (see `~/personal/znext` for a provisioned example).
+App-code tweaks are automated as idempotent file patches (each backed up to
+`<file>.bak` before the first change; re-runs are no-ops):
+
+- Next.js: `output: "standalone"` + `allowedDevOrigins` in `next.config.*`,
+  and the `dev` / `dev:server` / `dev:logs` / `dev:down` scripts in
+  `package.json` (the container CMD runs `dev:server`, the host `dev`
+  orchestrates compose — they must stay distinct, see the stack Dockerfile).
+- Laravel: the HMR `server` block in `vite.config.js` (extends an existing
+  `server:` block when present; Vite ≥ 8 emits `ws` instead of `hmr`),
+  `$middleware->trustProxies(at: '*')` in `bootstrap/app.php`,
+  `composer require league/flysystem-aws-s3-v3` inside the app container
+  (only when `composer.json` lacks it), and a fixup that hands root-owned
+  `storage` / `bootstrap/cache` / `node_modules` / `public` files back to
+  the stack user.
+
+When a file's shape doesn't match the known anchors, the tweak is skipped
+and reported under "Manual follow-ups" with the reason.
 
 ## Usage
 

@@ -33,7 +33,12 @@ pub fn detect_stack(project_dir: &str) -> Option<Stack> {
     if Path::new(&format!("{project_dir}/artisan")).is_file() {
         return Some(Stack::Laravel);
     }
-    for f in ["next.config.ts", "next.config.mts", "next.config.mjs", "next.config.js"] {
+    for f in [
+        "next.config.ts",
+        "next.config.mts",
+        "next.config.mjs",
+        "next.config.js",
+    ] {
         if Path::new(&format!("{project_dir}/{f}")).is_file() {
             return Some(Stack::Nextjs);
         }
@@ -189,7 +194,11 @@ impl Answers {
     }
 
     pub fn templates_dir(&self) -> String {
-        format!("{}/docker/{}", self.docker_dir, self.stack.templates_subdir())
+        format!(
+            "{}/docker/{}",
+            self.docker_dir,
+            self.stack.templates_subdir()
+        )
     }
 
     pub fn script_path(&self) -> String {
@@ -210,8 +219,13 @@ impl Answers {
 pub fn validate_project(name: &str) -> Validation {
     let ok = (3..=63).contains(&name.len())
         && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-        && name.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        && name
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if ok {
         Validation::Valid
     } else {

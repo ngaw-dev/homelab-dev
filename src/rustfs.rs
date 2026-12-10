@@ -1,6 +1,6 @@
 use std::process::{Command, Stdio};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rand::RngCore;
 use rand::rng;
 
@@ -39,7 +39,9 @@ fn hex(bytes: &[u8]) -> String {
 /// nothing else. `mc admin policy create` reads this from a file (stdin is
 /// not supported).
 pub fn bucket_policy(bucket: &str) -> String {
-    let mut s = String::from("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\"],\"Resource\":[");
+    let mut s = String::from(
+        "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\"],\"Resource\":[",
+    );
     s.push_str(&format!("\"arn:aws:s3:::{bucket}\""));
     s.push(',');
     s.push_str(&format!("\"arn:aws:s3:::{bucket}/*\""));
@@ -67,7 +69,13 @@ pub fn parse_rustfs_root(content: &str) -> Option<RootKeys> {
             .lines()
             .map(str::trim)
             .find(|l| l.starts_with(&prefix) && !l.starts_with('#'))
-            .map(|l| l[prefix.len()..].trim().trim_matches('\'').trim_matches('"').to_string())
+            .map(|l| {
+                l[prefix.len()..]
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string()
+            })
             .filter(|v| !v.is_empty())
     };
     Some(RootKeys {

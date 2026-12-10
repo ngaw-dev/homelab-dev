@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use homelab_dev::config::{self, Answers, DbFlavor, Stack};
 use homelab_dev::env_file;
 use homelab_dev::execute::{self, Failure};
 use homelab_dev::generate::{self, Action};
 use homelab_dev::ports;
 use homelab_dev::rustfs;
+use homelab_dev::tweaks;
 use homelab_dev::ui;
 use inquire::{Confirm, Select, Text};
 use owo_colors::OwoColorize;
@@ -58,7 +59,11 @@ fn main() -> Result<()> {
     println!("{}", ui::banner());
     println!(
         "  {}\n",
-        format!("{} stack provisioning, interactive", stack.label().to_lowercase()).dimmed()
+        format!(
+            "{} stack provisioning, interactive",
+            stack.label().to_lowercase()
+        )
+        .dimmed()
     );
 
     let docker_dir = expand_tilde("~/docker");
@@ -69,14 +74,18 @@ fn main() -> Result<()> {
         Some(name) => (
             name.trim().to_lowercase(),
             match stack {
-                Stack::Laravel => {
-                    Some(if pgsql { DbFlavor::Postgres } else { DbFlavor::MariaDb })
-                }
+                Stack::Laravel => Some(if pgsql {
+                    DbFlavor::Postgres
+                } else {
+                    DbFlavor::MariaDb
+                }),
                 Stack::Nextjs => {
                     if pgsql {
                         println!(
                             "{}",
-                            ui::warn("--pgsql has no effect on Next.js stacks (no database provisioning)")
+                            ui::warn(
+                                "--pgsql has no effect on Next.js stacks (no database provisioning)"
+                            )
                         );
                     }
                     None
@@ -99,11 +108,7 @@ fn main() -> Result<()> {
             required.push(format!("{}/{}", templates, db.compose_file()));
             required.push(format!("{templates}/nginx"));
             required.push(format!("{templates}/php"));
-            required.push(format!(
-                "{}/services/{}",
-                docker_dir,
-                db.create_script()
-            ));
+            required.push(format!("{}/services/{}", docker_dir, db.create_script()));
         }
         Stack::Nextjs => {
             required.push(format!("{templates}/docker-compose.yml"));
@@ -121,10 +126,12 @@ fn main() -> Result<()> {
     let (redis_password, root, aws) = if stack == Stack::Laravel {
         let docker_env = std::fs::read_to_string(format!("{docker_dir}/.env"))
             .with_context(|| format!("cannot read {docker_dir}/.env"))?;
-        let redis_password =
-            env_file::env_value(&docker_env, "REDIS_PASSWORD").unwrap_or_default();
+        let redis_password = env_file::env_value(&docker_env, "REDIS_PASSWORD").unwrap_or_default();
         if redis_password.is_empty() {
-            println!("{}", ui::warn("REDIS_PASSWORD missing in ~/docker/.env — .env will get an empty value"));
+            println!(
+                "{}",
+                ui::warn("REDIS_PASSWORD missing in ~/docker/.env — .env will get an empty value")
+            );
         }
         let root = rustfs::parse_rustfs_root(&docker_env)
             .context("RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY missing from ~/docker/.env")?;
@@ -138,8 +145,7 @@ fn main() -> Result<()> {
     // re-runs — even outside 9100-9999, so manually provisioned projects
     // keep their ports); live listeners, docker publishes and sibling
     // projects' claims are taken.
-    let own_env =
-        std::fs::read_to_string(format!("{project_dir}/.env")).unwrap_or_default();
+    let own_env = std::fs::read_to_string(format!("{project_dir}/.env")).unwrap_or_default();
     let own_app = env_file::env_value(&own_env, "APP_PORT").and_then(|v| v.parse().ok());
     let dev_port_key = match stack {
         Stack::Laravel => "VITE_PORT",
@@ -198,6 +204,7 @@ fn main() -> Result<()> {
 
     // Execute.
     let mut failures: Vec<Failure> = Vec::new();
+    let mut manual_notes: Vec<String> = Vec::new();
     let mut db_password = String::new();
     let total = plan.len();
 
@@ -216,10 +223,18 @@ fn main() -> Result<()> {
                     Ok(out) => match parse_password(&out) {
                         Some(pw) => {
                             db_password = pw;
-                            println!("  {} {}", ui::ICON_CHECK.green(), "credentials captured".dimmed());
+                            println!(
+                                "  {} {}",
+                                ui::ICON_CHECK.green(),
+                                "credentials captured".dimmed()
+                            );
                         }
                         None => {
-                            println!("  {} {}", ui::ICON_CROSS.red(), "could not parse credentials".red());
+                            println!(
+                                "  {} {}",
+                                ui::ICON_CROSS.red(),
+                                "could not parse credentials".red()
+                            );
                             failures.push(Failure {
                                 description: "Parse database credentials from script output".into(),
                                 command: execute::describe_step_masked(step, &mask),
@@ -236,7 +251,12 @@ fn main() -> Result<()> {
             Action::EnsureMc => {
                 println!(
                     "{}",
-                    ui::step(i + 1, total, ui::ICON_WRENCH, "Ensure mc client is available")
+                    ui::step(
+                        i + 1,
+                        total,
+                        ui::ICON_WRENCH,
+                        "Ensure mc client is available"
+                    )
                 );
                 if let Err(e) = ensure_mc(interactive) {
                     println!("  {} {}", ui::ICON_CROSS.red(), format!("{e:#}").red());
@@ -250,7 +270,12 @@ fn main() -> Result<()> {
             Action::PolicyFile { path, content } => {
                 println!(
                     "{}",
-                    ui::step(i + 1, total, ui::ICON_FILE, &format!("Write bucket policy JSON to {path}"))
+                    ui::step(
+                        i + 1,
+                        total,
+                        ui::ICON_FILE,
+                        &format!("Write bucket policy JSON to {path}")
+                    )
                 );
                 if let Err(e) = std::fs::write(path, content) {
                     failures.push(Failure {
@@ -263,7 +288,12 @@ fn main() -> Result<()> {
             Action::WriteEnv => {
                 println!(
                     "{}",
-                    ui::step(i + 1, total, ui::ICON_CONFIG, "Update .env (dedupe + fill values)")
+                    ui::step(
+                        i + 1,
+                        total,
+                        ui::ICON_CONFIG,
+                        "Update .env (dedupe + fill values)"
+                    )
                 );
                 write_env(
                     &answers,
@@ -273,6 +303,44 @@ fn main() -> Result<()> {
                     &redis_password,
                     &mut failures,
                 );
+            }
+            Action::PatchTweaks => {
+                println!(
+                    "{}",
+                    ui::step(
+                        i + 1,
+                        total,
+                        ui::ICON_CONFIG,
+                        &tweaks::description(&answers)
+                    )
+                );
+                for t in tweaks::apply(&answers) {
+                    match &t.status {
+                        tweaks::Status::Patched => {
+                            println!(
+                                "  {} {} patched (backup at <file>.bak)",
+                                ui::ICON_CHECK.green(),
+                                t.name
+                            );
+                        }
+                        tweaks::Status::Unchanged => {
+                            println!(
+                                "  {} {} already correct",
+                                ui::ICON_CHECK.green(),
+                                t.name.dimmed()
+                            );
+                        }
+                        tweaks::Status::Skipped(reason) => {
+                            println!(
+                                "  {} {} — {}",
+                                ui::ICON_WARN.yellow(),
+                                t.name.yellow(),
+                                reason.dimmed()
+                            );
+                            manual_notes.push(format!("{}: {}", t.name, reason));
+                        }
+                    }
+                }
             }
         }
     }
@@ -301,7 +369,7 @@ fn main() -> Result<()> {
             ui::info("")
         );
     }
-    print_followups(&answers);
+    print_followups(&answers, &manual_notes);
     Ok(())
 }
 
@@ -319,9 +387,12 @@ fn prompt_identity(stack: Stack, project_dir: &str) -> Result<(String, Option<Db
     .prompt()?;
     let db = match stack {
         Stack::Laravel => {
-            let db = Select::new("Database", vec!["MariaDB".to_string(), "PostgreSQL".to_string()])
-                .with_starting_cursor(0)
-                .prompt()?;
+            let db = Select::new(
+                "Database",
+                vec!["MariaDB".to_string(), "PostgreSQL".to_string()],
+            )
+            .with_starting_cursor(0)
+            .prompt()?;
             Some(if db == "PostgreSQL" {
                 DbFlavor::Postgres
             } else {
@@ -352,14 +423,21 @@ fn prompt_port(
 ) -> Result<u16> {
     let options = ports::prompt_options(taken, exclude, own);
     if options.is_empty() {
-        bail!("no free ports left in {}..={}", ports::PORT_MIN, ports::PORT_MAX);
+        bail!(
+            "no free ports left in {}..={}",
+            ports::PORT_MIN,
+            ports::PORT_MAX
+        );
     }
     let cursor = own
         .and_then(|p| options.iter().position(|o| *o == p))
         .unwrap_or(0);
-    let choice = Select::new(label, options.iter().map(|p| p.to_string()).collect::<Vec<_>>())
-        .with_starting_cursor(cursor)
-        .prompt()?;
+    let choice = Select::new(
+        label,
+        options.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+    )
+    .with_starting_cursor(cursor)
+    .prompt()?;
     choice
         .parse()
         .map_err(|e| anyhow::anyhow!("bad port selection: {e}"))
@@ -367,36 +445,58 @@ fn prompt_port(
 
 /// Dry run: print every planned step, a .env preview (with placeholders for
 /// run-time secrets), manual follow-ups and the -y rerun command.
-fn dry_run(
-    a: &Answers,
-    plan: &[Action],
-    mask: &[String],
-    own_env: &str,
-    redis_missing: bool,
-) {
+fn dry_run(a: &Answers, plan: &[Action], mask: &[String], own_env: &str, redis_missing: bool) {
     println!("{}", ui::section("The following will be executed"));
     for (i, action) in plan.iter().enumerate() {
         match action {
             Action::Run(step) | Action::Db(step) => {
-                println!("{}", ui::step(i + 1, plan.len(), step.icon, &step.description));
+                println!(
+                    "{}",
+                    ui::step(i + 1, plan.len(), step.icon, &step.description)
+                );
                 println!("  {}", execute::describe_step_masked(step, mask));
             }
             Action::EnsureMc => {
                 println!(
                     "{}",
-                    ui::step(i + 1, plan.len(), ui::ICON_WRENCH, "Ensure mc client (download to ~/.local/bin when missing)")
+                    ui::step(
+                        i + 1,
+                        plan.len(),
+                        ui::ICON_WRENCH,
+                        "Ensure mc client (download to ~/.local/bin when missing)"
+                    )
                 );
             }
             Action::PolicyFile { path, .. } => {
                 println!(
                     "{}",
-                    ui::step(i + 1, plan.len(), ui::ICON_FILE, &format!("Write bucket policy JSON to {path}"))
+                    ui::step(
+                        i + 1,
+                        plan.len(),
+                        ui::ICON_FILE,
+                        &format!("Write bucket policy JSON to {path}")
+                    )
                 );
             }
             Action::WriteEnv => {
                 println!(
                     "{}",
-                    ui::step(i + 1, plan.len(), ui::ICON_CONFIG, "Update .env (dedupe + fill values, backup to .env.bak)")
+                    ui::step(
+                        i + 1,
+                        plan.len(),
+                        ui::ICON_CONFIG,
+                        "Update .env (dedupe + fill values, backup to .env.bak)"
+                    )
+                );
+            }
+            Action::PatchTweaks => {
+                println!(
+                    "{}",
+                    ui::step(i + 1, plan.len(), ui::ICON_CONFIG, &tweaks::description(a))
+                );
+                println!(
+                    "  {}",
+                    "idempotent file patches, each backed up to <file>.bak".dimmed()
                 );
             }
         }
@@ -408,7 +508,11 @@ fn dry_run(
         ".env preview (values marked <…> are generated at run time)".bold()
     );
     let ph = "<generated at run>";
-    let redis_ph = if redis_missing { "" } else { "<from ~/docker/.env>" };
+    let redis_ph = if redis_missing {
+        ""
+    } else {
+        "<from ~/docker/.env>"
+    };
     let placeholder_keys = rustfs::Keys {
         access: ph.to_string(),
         secret: ph.to_string(),
@@ -417,7 +521,7 @@ fn dry_run(
     let (preview, _) = env_file::upsert(own_env, &updates);
     println!("{}", preview.dimmed());
 
-    print_followups(a);
+    print_followups(a, &[]);
 
     let mut rerun = format!("homelab-dev {}", a.project);
     if a.stack == Stack::Laravel && a.db == Some(DbFlavor::Postgres) {
@@ -450,13 +554,14 @@ fn write_env(
     }
     let env_path = format!("{}/.env", a.project_dir);
     if !existing.is_empty()
-        && let Err(e) = std::fs::write(format!("{env_path}.bak"), existing) {
-            failures.push(Failure {
-                description: "Backup .env to .env.bak".into(),
-                command: format!("cp {env_path} {env_path}.bak"),
-                output: e.to_string(),
-            });
-        }
+        && let Err(e) = std::fs::write(format!("{env_path}.bak"), existing)
+    {
+        failures.push(Failure {
+            description: "Backup .env to .env.bak".into(),
+            command: format!("cp {env_path} {env_path}.bak"),
+            output: e.to_string(),
+        });
+    }
     // Next.js stacks have no S3 keys; env_updates ignores them there.
     let empty_keys = rustfs::Keys {
         access: String::new(),
@@ -479,7 +584,11 @@ fn write_env(
             line.dimmed()
         );
     }
-    println!("  {} {}", ui::ICON_CHECK.green(), "values written to .env".green());
+    println!(
+        "  {} {}",
+        ui::ICON_CHECK.green(),
+        "values written to .env".green()
+    );
 }
 
 /// `Password:` line from the db helper script output.
@@ -506,7 +615,10 @@ fn ensure_mc(interactive: bool) -> Result<()> {
             bail!("declined — install mc yourself (see the homelab-dev README) and re-run");
         }
     } else {
-        println!("  {} mc not found, downloading to {dest}", ui::ICON_INFO.cyan());
+        println!(
+            "  {} mc not found, downloading to {dest}",
+            ui::ICON_INFO.cyan()
+        );
     }
     rustfs::install_mc(&dest)
 }
@@ -528,119 +640,45 @@ fn print_summary(a: &Answers) {
     if a.stack == Stack::Laravel {
         println!(
             "{}",
-            ui::label_value(
-                "Database",
-                &format!("{} / {}", a.dbname(), a.db_user())
-            )
+            ui::label_value("Database", &format!("{} / {}", a.dbname(), a.db_user()))
         );
         println!(
             "{}",
-            ui::label_value("Bucket", &format!("{} (policy {})", a.bucket(), a.bucket_policy()))
+            ui::label_value(
+                "Bucket",
+                &format!("{} (policy {})", a.bucket(), a.bucket_policy())
+            )
         );
     }
 }
 
-/// Steps that stay manual: app-code tweaks the tool refuses to regex-patch.
-fn print_followups(a: &Answers) {
-    println!("\n{}", ui::section("Manual app tweaks (not automated)"));
-
-    if a.stack == Stack::Nextjs {
+/// Anything the automated tweaks could not apply (unusual file shapes),
+/// with the remediation for the cases the tool still leaves to the user.
+fn print_followups(a: &Answers, notes: &[String]) {
+    if !notes.is_empty() {
         println!(
-            "  {} next.config.ts — allow the dev vhost origin (dev servers block cross-origin assets):",
+            "\n{}",
+            ui::section("Manual follow-ups (automation skipped these)")
+        );
+        for note in notes {
+            println!("  {} {}", ui::ICON_WARN.yellow(), note);
+        }
+    }
+
+    if a.stack == Stack::Laravel {
+        // Only relevant after a prior root-run corrupted ownership; the
+        // provisioning plan already runs the automated fixup.
+        println!("\n{}", ui::section("If this stack ran as root before"));
+        println!(
+            "  {} vendor/ is not covered by the automatic fixup:",
             "1.".dimmed()
         );
         println!(
-            "{}",
-            format!(r#"     allowedDevOrigins: ["{}"],"#, a.dev_fqn()).dimmed()
-        );
-
-        println!(
-            "  {} next.config.ts — the stack Dockerfile builds the standalone output:",
-            "2.".dimmed()
-        );
-        println!("{}", r#"     output: "standalone","#.dimmed());
-
-        println!(
-            "  {} package.json — scripts to drive the dev profile (like ~/personal/znext):",
-            "3.".dimmed()
-        );
-        println!(
-            "{}",
-            format!(
-                r#"     "dev": "docker compose --profile dev up -d dev && echo dev server → {}","#,
-                a.dev_url()
-            )
-            .dimmed()
-        );
-        println!(
-            "{}",
-            r#"     "dev:logs": "docker compose --profile dev logs -f dev","#.dimmed()
-        );
-        println!(
-            "{}",
-            r#"     "dev:down": "docker compose --profile dev down --remove-orphans","#.dimmed()
-        );
-        return;
-    }
-
-    println!("  {} vite.config.js — HMR must target the public host:", "1.".dimmed());
-    println!(
-        "{}",
-        r#"     const appUrl = process.env.APP_URL ? new URL(process.env.APP_URL) : null;
-     const proxied = appUrl?.protocol === 'https:';
-     // inside defineConfig({ plugins: [ ... ] }):
-     server: {
-         ...(proxied && {
-             allowedHosts: [appUrl.hostname],
-             hmr: { host: appUrl.hostname, protocol: 'wss', clientPort: 443, path: '/__vite_hmr' },
-         }),
-     },"#
-            .dimmed()
-    );
-
-    println!(
-        "     {}",
-        "(Vite 8: use ws: { ... } with the same options, server.hmr is deprecated there)".dimmed()
-    );
-
-    println!(
-        "  {} bootstrap/app.php — trust the edge proxy so the app sees https:",
-        "2.".dimmed()
-    );
-    println!(
-        "{}",
-        r#"     ->withMiddleware(function (Middleware $middleware): void {
-         $middleware->trustProxies(at: '*');
-     })"#
-            .dimmed()
-    );
-
-    let composer =
-        std::fs::read_to_string(format!("{}/composer.json", a.project_dir)).unwrap_or_default();
-    if !composer.contains("league/flysystem-aws-s3-v3") {
-        println!(
-            "  {} FILESYSTEM_DISK=s3 needs the S3 flysystem adapter:",
-            "3.".dimmed()
-        );
-        println!(
             "     {}",
-            "composer require league/flysystem-aws-s3-v3".bright_blue()
+            "docker compose run --rm --no-deps -u root --entrypoint sh node -c 'chown -R $(id -u):$(id -g) vendor'"
+                .bright_blue()
         );
     }
-
-    println!(
-        "  {} if this stack ran as root before, hand the files back:",
-        "4.".dimmed()
-    );
-    println!(
-        "     {}",
-        "docker compose down   # also lets Vite remove public/hot".bright_blue()
-    );
-    println!(
-        "     {}",
-        "docker compose run --rm --no-deps -u root --entrypoint sh node -c 'chown -R 1000:1000 storage bootstrap/cache node_modules public package-lock.json'"
-            .bright_blue()
-    );
 }
 
 /// Expand a leading `~` to the home dir.
