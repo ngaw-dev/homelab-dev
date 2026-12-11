@@ -5,16 +5,21 @@ dev server: docker compose files, edge nginx vhost, database, and a
 bucket-scoped RustFS (S3) key — the automated version of
 `~/docker/docker/laravel/instruction.md`. Laravel projects get the full
 treatment; Next.js projects get a minimal stack (templates + edge vhosts +
-.env, no database/S3).
+.env, no database/S3); standalone apps (Blinko, etc.) reuse their own
+docker-compose.yml.
 
 ## What it does
 
 Run it from inside an existing project (`laravel new` / `create-next-app`
-first). The stack is detected from the project layout — `artisan` means
+first, or a folder with the app's own `docker-compose.yml` for standalone
+apps). The stack is detected from the project layout — `artisan` means
 Laravel, `next.config.*` or a `package.json` depending on `next` means
-Next.js — and `--next` / `--laravel` override it. It prompts for the
-project name (defaults to the folder name), the database flavor (Laravel
-only: MariaDB / PostgreSQL) and the two published ports, then:
+Next.js, a `docker-compose.yml`/`compose.yml` (and nothing else matched)
+means Standalone — and `--next` / `--laravel` / `--standalone` override
+it. It prompts for the project name (defaults to the folder name), the
+database flavor (Laravel only: MariaDB / PostgreSQL) and the two published
+ports (standalone: no port prompts — ports come from the compose file),
+then:
 
 - Picks free host ports in **9100–9999**, showing the **5 nearest available**
   for `APP_PORT` and the dev-server port (`VITE_PORT` for Laravel,
@@ -67,9 +72,38 @@ only: MariaDB / PostgreSQL) and the two published ports, then:
 - Runs `docker compose up -d --build` (the `dev` service is
   profile-gated) and a final `curl` check against `https://<name>.amolw.fyi`.
 
-Both stacks: failures don't abort the run — all steps execute and a summary
+### Standalone-app steps
+
+For apps that ship as a docker image with their own compose file (Blinko,
+etc.) — no source tree, no build:
+
+- **No port prompts**: the compose file's `ports:` entries are read
+  (serde_yaml, string/number/map forms). Each host port is kept when free;
+  a taken port is silently remapped to the nearest free port in
+  9100–9999. The compose file is rewritten in place (backup at
+  `docker-compose.yml.bak`) with every mapping pinned to
+  `127.0.0.1:<host>:<container>` — nothing is ever exposed publicly
+  except through the edge vhost. Re-runs resolve to the same ports
+  (idempotent); variable host ports (`${PORT}`) are left untouched.
+- Rewrites the project `.env` with the minimal key set (`UID`, `GID`,
+  `APP_PORT`, `APP_URL`) — the app's own env stays in the compose file
+  the user brought. The `APP_PORT` claim in `.env` is what sibling
+  projects' port scanning sees, so resolved ports are never handed out
+  twice.
+- Writes one edge vhost (the Next.js prod shape — reverse proxy,
+  `proxy_buffering off`, 300s read timeout) for `<name>.amolw.fyi` →
+  the first resolved compose port, then `nginx -t` + reload (sudo).
+- Runs `docker compose up -d` — with `--build` only when the compose
+  file carries a `build:` section — and a final `curl` check against
+  `https://<name>.amolw.fyi`.
+
+All stacks: failures don't abort the run — all steps execute and a summary
 of failed steps (with their captured output) is shown at the end. Every
 step is idempotent, so fixing a failure and re-running is safe.
+Long-running steps (`docker compose up` / image pulls / builds / composer
+installs) stream their output live to the terminal (dimmed, indented) —
+secrets are masked there too, and a failure still repeats the last 40
+lines in the summary.
 
 The domain is fixed: `<name>.amolw.fyi` (wildcard DNS + wildcard Let's
 Encrypt cert already exist on the edge). No certificates are managed here —
@@ -96,17 +130,19 @@ and reported under "Manual follow-ups" with the reason.
 ## Usage
 
 ```bash
-cd ~/personal/<project>     # a Laravel or Next.js project root
+cd ~/personal/<project>     # a Laravel/Next.js project or a standalone app folder
 homelab-dev                 # interactive prompts, dry run
 homelab-dev -y              # interactive prompts, execute
 homelab-dev <name>          # non-interactive defaults, dry run
 homelab-dev <name> -y       # non-interactive, execute
 homelab-dev <name> --pgsql -y   # same, with PostgreSQL (Laravel only)
 homelab-dev <name> --next -y    # force the Next.js stack
+homelab-dev --standalone -y     # force the standalone (own compose) stack
 ```
 
 Non-interactive defaults: MariaDB for Laravel; the project's current ports
-if still free (any range), otherwise the nearest free ports.
+if still free (any range), otherwise the nearest free ports. Standalone
+stacks never prompt for ports (the compose file is the source of truth).
 
 Options:
 
@@ -116,12 +152,15 @@ Options:
 | `--pgsql`        | PostgreSQL stack (non-interactive Laravel only)   |
 | `--next`         | Force the Next.js stack (overrides detection)     |
 | `--laravel`      | Force the Laravel stack (overrides detection)     |
+| `--standalone`   | Force the standalone stack (overrides detection)  |
 
 Prerequisites: the shared infra from `~/docker` (`install.sh services` +
 the `dev` docker network) for Laravel, sudo rights for the nginx steps, and
 `curl`. The `mc` client is downloaded on first use when missing (Laravel
 only). Next.js stacks need `~/docker/docker/nextjs/` (`docker-compose.yml`,
-`Dockerfile`) and only require docker itself.
+`Dockerfile`) and only require docker itself. Standalone stacks need the
+app's own compose file in the project dir (`docker-compose.yml` /
+`compose.yml`) and only require docker itself.
 
 ## Port selection
 
@@ -131,6 +170,11 @@ The prompt lists the 5 free ports closest to 9100 with the cursor on the
 first (Enter = default); on a re-run the cursor starts on the project's own
 port when it is still free, so ports stay stable — and an own port outside
 9100–9999 is offered back first rather than being silently reassigned.
+
+Standalone stacks skip the prompt entirely: the compose file's host ports
+resolve as-is (free) or remap to the nearest free port in 9100–9999, and
+the resolved `APP_PORT` is written to the project `.env` so the claim is
+visible to sibling scans on the next run.
 
 ## Secrets
 

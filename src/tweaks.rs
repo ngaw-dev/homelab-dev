@@ -37,6 +37,7 @@ pub fn description(a: &Answers) -> String {
         Stack::Laravel => {
             "Patch vite.config.js (HMR server block) and bootstrap/app.php (trustProxies)".into()
         }
+        Stack::Standalone => "No app-code tweaks for standalone stacks".into(),
     }
 }
 
@@ -62,6 +63,8 @@ pub fn apply(a: &Answers) -> Vec<Tweak> {
                 |c| bootstrap_app(&c),
             ),
         ],
+        // Standalone apps ship as images; there is no app code to patch.
+        Stack::Standalone => Vec::new(),
     }
 }
 

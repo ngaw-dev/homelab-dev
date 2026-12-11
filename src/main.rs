@@ -19,8 +19,18 @@ fn main() -> Result<()> {
     let pgsql = args.iter().any(|a| a == "--pgsql");
     let next_flag = args.iter().any(|a| a == "--next");
     let laravel_flag = args.iter().any(|a| a == "--laravel");
-    if next_flag && laravel_flag {
-        bail!("--next and --laravel are mutually exclusive");
+    let standalone_flag = args.iter().any(|a| a == "--standalone");
+    let flags = ["-y", "--yes", "--pgsql", "--next", "--laravel", "--standalone"];
+    let forced = [
+        next_flag.then_some(Stack::Nextjs),
+        laravel_flag.then_some(Stack::Laravel),
+        standalone_flag.then_some(Stack::Standalone),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if forced.len() > 1 {
+        bail!("--next, --laravel and --standalone are mutually exclusive");
     }
     let positional: Vec<String> = args
         .iter()
@@ -28,11 +38,9 @@ fn main() -> Result<()> {
         .cloned()
         .collect();
     for a in &args {
-        if a.starts_with('-')
-            && !["-y", "--yes", "--pgsql", "--next", "--laravel"].contains(&a.as_str())
-        {
+        if a.starts_with('-') && !flags.contains(&a.as_str()) {
             bail!(
-                "unknown flag {a}\nusage: homelab-dev [project] [-y] [--pgsql] [--next|--laravel]"
+                "unknown flag {a}\nusage: homelab-dev [project] [-y] [--pgsql] [--next|--laravel|--standalone]"
             );
         }
     }
@@ -44,12 +52,12 @@ fn main() -> Result<()> {
         .canonicalize()
         .unwrap_or_else(|_| std::env::current_dir().expect("cwd"));
     let project_dir = project_dir.display().to_string();
-    let stack = match (next_flag, laravel_flag) {
-        (true, false) => Stack::Nextjs,
-        (false, true) => Stack::Laravel,
-        _ => config::detect_stack(&project_dir).with_context(|| {
+    let stack = match forced.first() {
+        Some(s) => *s,
+        None => config::detect_stack(&project_dir).with_context(|| {
             format!(
-                "cannot detect the stack of {} (no artisan, no next config) — pass --next or --laravel",
+                "cannot detect the stack of {} (no artisan, no next config, no compose file) — \
+                 pass --next, --laravel or --standalone",
                 project_dir
             )
         })?,
@@ -79,12 +87,12 @@ fn main() -> Result<()> {
                 } else {
                     DbFlavor::MariaDb
                 }),
-                Stack::Nextjs => {
+                Stack::Nextjs | Stack::Standalone => {
                     if pgsql {
                         println!(
                             "{}",
                             ui::warn(
-                                "--pgsql has no effect on Next.js stacks (no database provisioning)"
+                                "--pgsql has no effect on this stack (no database provisioning)"
                             )
                         );
                     }
@@ -99,20 +107,29 @@ fn main() -> Result<()> {
         );
     }
 
-    // Shared infra files must be where we expect them.
-    let templates = format!("{docker_dir}/docker/{}", stack.templates_subdir());
-    let mut required = vec![format!("{docker_dir}/.env")];
+    // Shared infra files must be where we expect them. Standalone stacks
+    // need nothing from the docker repo (the compose file is the app's own).
+    let mut required = Vec::new();
     match stack {
         Stack::Laravel => {
+            let templates = format!("{docker_dir}/docker/laravel");
             let db = db.expect("interactive Laravel prompts always set db");
+            required.push(format!("{docker_dir}/.env"));
             required.push(format!("{}/{}", templates, db.compose_file()));
             required.push(format!("{templates}/nginx"));
             required.push(format!("{templates}/php"));
             required.push(format!("{}/services/{}", docker_dir, db.create_script()));
         }
         Stack::Nextjs => {
+            let templates = format!("{docker_dir}/docker/nextjs");
             required.push(format!("{templates}/docker-compose.yml"));
             required.push(format!("{templates}/Dockerfile"));
+        }
+        Stack::Standalone => {
+            let compose = config::compose_file_name(&project_dir).with_context(|| {
+                format!("no docker-compose.yml found in {project_dir} — standalone stacks need the app's own compose file")
+            })?;
+            required.push(format!("{project_dir}/{compose}"));
         }
     }
     for path in &required {
@@ -121,8 +138,8 @@ fn main() -> Result<()> {
         }
     }
 
-    // Secrets only matter for Laravel (RustFS + redis); Next.js stacks are
-    // minimal and never touch them.
+    // Secrets only matter for Laravel (RustFS + redis); Next.js and
+    // Standalone stacks never touch them.
     let (redis_password, root, aws) = if stack == Stack::Laravel {
         let docker_env = std::fs::read_to_string(format!("{docker_dir}/.env"))
             .with_context(|| format!("cannot read {docker_dir}/.env"))?;
@@ -149,29 +166,61 @@ fn main() -> Result<()> {
     let own_app = env_file::env_value(&own_env, "APP_PORT").and_then(|v| v.parse().ok());
     let dev_port_key = match stack {
         Stack::Laravel => "VITE_PORT",
-        Stack::Nextjs => "APP_DEV_PORT",
+        Stack::Nextjs | Stack::Standalone => "APP_DEV_PORT",
     };
     let own_dev = env_file::env_value(&own_env, dev_port_key).and_then(|v| v.parse().ok());
     let taken = ports::scan_taken(&personal_dir, &project_dir);
 
-    let app_port = if interactive {
-        prompt_port(
-            "APP_PORT (web container, published on 127.0.0.1)",
-            &taken,
-            &[],
-            own_app,
-        )?
-    } else {
-        own_app
-            .filter(|p| !taken.contains(p))
-            .unwrap_or_else(|| ports::nearest_free(&taken, &[], 1)[0])
-    };
-    let dev_port = if interactive {
-        prompt_port(dev_port_prompt_label(stack), &taken, &[app_port], own_dev)?
-    } else {
-        own_dev
-            .filter(|p| !taken.contains(p) && *p != app_port)
-            .unwrap_or_else(|| ports::nearest_free(&taken, &[app_port], 1)[0])
+    let (app_port, dev_port) = match stack {
+        // Standalone: no prompting. The compose file's own host ports are
+        // resolved (remapped to the nearest free port when taken) and the
+        // first one becomes APP_PORT; the others keep working under their
+        // resolved ports (only reachable locally).
+        Stack::Standalone => {
+            let compose_path = config::compose_file_name(&project_dir)
+                .map(|f| format!("{project_dir}/{f}"))
+                .expect("existence checked above");
+            let content = std::fs::read_to_string(&compose_path)
+                .with_context(|| format!("cannot read {compose_path}"))?;
+            let doc = homelab_dev::compose::parse(&content)?;
+            let mappings = homelab_dev::compose::port_mappings(&doc);
+            if mappings.is_empty() {
+                bail!("no `ports:` entries in {compose_path} — nothing to proxy");
+            }
+            // Re-runs resolve the (already-rewritten) entries to the same
+            // ports, so this stays stable. APP_PORT is the first resolved
+            // mapping; a None (variable host port) is skipped.
+            let (resolved, _changed) = homelab_dev::compose::resolve_ports(&mappings, &taken);
+            let first = resolved
+                .iter()
+                .flatten()
+                .copied()
+                .next()
+                .with_context(|| format!("no static host ports in {compose_path} — cannot pick APP_PORT"))?;
+            (first, 0)
+        }
+        Stack::Laravel | Stack::Nextjs => {
+            let app_port = if interactive {
+                prompt_port(
+                    "APP_PORT (web container, published on 127.0.0.1)",
+                    &taken,
+                    &[],
+                    own_app,
+                )?
+            } else {
+                own_app
+                    .filter(|p| !taken.contains(p))
+                    .unwrap_or_else(|| ports::nearest_free(&taken, &[], 1)[0])
+            };
+            let dev_port = if interactive {
+                prompt_port(dev_port_prompt_label(stack), &taken, &[app_port], own_dev)?
+            } else {
+                own_dev
+                    .filter(|p| !taken.contains(p) && *p != app_port)
+                    .unwrap_or_else(|| ports::nearest_free(&taken, &[app_port], 1)[0])
+            };
+            (app_port, dev_port)
+        }
     };
 
     let answers = Answers {
@@ -182,6 +231,7 @@ fn main() -> Result<()> {
         app_port,
         dev_port,
         docker_dir: docker_dir.clone(),
+        taken_ports: Some(taken),
     };
     print_summary(&answers);
 
@@ -304,6 +354,48 @@ fn main() -> Result<()> {
                     &mut failures,
                 );
             }
+            Action::RewriteCompose { path, content } => {
+                println!(
+                    "{}",
+                    ui::step(
+                        i + 1,
+                        total,
+                        ui::ICON_CONFIG,
+                        &format!("Rewrite compose ports in {path} (loopback + free ports)")
+                    )
+                );
+                let existing = std::fs::read_to_string(path).unwrap_or_default();
+                if existing != *content {
+                    if !existing.is_empty()
+                        && let Err(e) = std::fs::write(format!("{path}.bak"), &existing)
+                    {
+                        failures.push(Failure {
+                            description: format!("Backup {path} to {path}.bak"),
+                            command: format!("cp {path} {path}.bak"),
+                            output: e.to_string(),
+                        });
+                    }
+                    if let Err(e) = std::fs::write(path, content) {
+                        failures.push(Failure {
+                            description: format!("Rewrite {path}"),
+                            command: format!("write {path}"),
+                            output: e.to_string(),
+                        });
+                    } else {
+                        println!(
+                            "  {} {} (backup at {path}.bak)",
+                            ui::ICON_CHECK.green(),
+                            "compose ports rewritten".green()
+                        );
+                    }
+                } else {
+                    println!(
+                        "  {} {}",
+                        ui::ICON_CHECK.green(),
+                        "compose ports already resolved".dimmed()
+                    );
+                }
+            }
             Action::PatchTweaks => {
                 println!(
                     "{}",
@@ -399,7 +491,7 @@ fn prompt_identity(stack: Stack, project_dir: &str) -> Result<(String, Option<Db
                 DbFlavor::MariaDb
             })
         }
-        Stack::Nextjs => None,
+        Stack::Nextjs | Stack::Standalone => None,
     };
     Ok((project.trim().to_string(), db))
 }
@@ -409,6 +501,7 @@ fn dev_port_prompt_label(stack: Stack) -> &'static str {
     match stack {
         Stack::Laravel => "VITE_PORT (node dev server, published on 127.0.0.1)",
         Stack::Nextjs => "APP_DEV_PORT (dev container, published on 127.0.0.1)",
+        Stack::Standalone => "APP_DEV_PORT (dev container, published on 127.0.0.1)",
     }
 }
 
@@ -486,6 +579,17 @@ fn dry_run(a: &Answers, plan: &[Action], mask: &[String], own_env: &str, redis_m
                         plan.len(),
                         ui::ICON_CONFIG,
                         "Update .env (dedupe + fill values, backup to .env.bak)"
+                    )
+                );
+            }
+            Action::RewriteCompose { path, .. } => {
+                println!(
+                    "{}",
+                    ui::step(
+                        i + 1,
+                        plan.len(),
+                        ui::ICON_CONFIG,
+                        &format!("Rewrite compose ports in {path} (loopback + free ports, backup to {path}.bak)")
                     )
                 );
             }
@@ -632,11 +736,21 @@ fn print_summary(a: &Answers) {
     if a.stack == Stack::Nextjs {
         println!("{}", ui::label_value("Dev site", &a.dev_url()));
     }
-    println!("{}", ui::label_value("APP_PORT", &a.app_port.to_string()));
-    println!(
-        "{}",
-        ui::label_value(a.dev_port_key(), &a.dev_port.to_string())
-    );
+    if a.stack != Stack::Standalone {
+        println!("{}", ui::label_value("APP_PORT", &a.app_port.to_string()));
+        println!(
+            "{}",
+            ui::label_value(a.dev_port_key(), &a.dev_port.to_string())
+        );
+    } else {
+        println!(
+            "{}",
+            ui::label_value(
+                "APP_PORT",
+                &format!("{} (from the compose file)", a.app_port)
+            )
+        );
+    }
     if a.stack == Stack::Laravel {
         println!(
             "{}",

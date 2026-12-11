@@ -2,6 +2,7 @@ use homelab_dev::config::{self, Answers, DbFlavor, Stack, validate_project};
 use homelab_dev::execute;
 use homelab_dev::generate::{self, Action};
 use homelab_dev::rustfs;
+use std::collections::BTreeSet;
 
 fn laravel_answers() -> Answers {
     Answers {
@@ -12,6 +13,7 @@ fn laravel_answers() -> Answers {
         app_port: 9111,
         dev_port: 9112,
         docker_dir: "/home/amolw/docker".into(),
+        taken_ports: None,
     }
 }
 
@@ -22,6 +24,44 @@ fn nextjs_answers() -> Answers {
         ..laravel_answers()
     }
 }
+
+/// A standalone project dir with a Blinko-shaped compose file; returns
+/// the dir path (caller must clean up).
+fn standalone_dir(tag: &str, compose: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("homelab-dev-standalone-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("docker-compose.yml"), compose).unwrap();
+    std::fs::write(dir.join(".env"), "").unwrap();
+    dir.display().to_string()
+}
+
+fn standalone_answers(tag: &str, compose: &str, taken: Option<BTreeSet<u16>>) -> (Answers, String) {
+    let dir = standalone_dir(tag, compose);
+    let a = Answers {
+        project: "blinko".into(),
+        project_dir: dir.clone(),
+        stack: Stack::Standalone,
+        db: None,
+        app_port: 1111,
+        dev_port: 0,
+        docker_dir: "/home/amolw/docker".into(),
+        taken_ports: taken,
+    };
+    (a, dir)
+}
+
+const BLINKO_COMPOSE: &str = r#"services:
+  blinko:
+    image: blinkospace/blinko:latest
+    container_name: blinko
+    ports:
+      - '1111:1111'
+    environment:
+      - JWT_SECRET=changeme
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+"#;
 
 fn keys() -> (rustfs::RootKeys, rustfs::Keys) {
     (
@@ -74,16 +114,22 @@ fn fqn_and_derived_names() {
         a.vhost_path(),
         "/etc/nginx/sites-available/ztest.amolw.fyi.conf"
     );
-    assert_eq!(a.templates_dir(), "/home/amolw/docker/docker/laravel");
+    assert_eq!(
+        a.templates_dir().as_deref(),
+        Some("/home/amolw/docker/docker/laravel")
+    );
 
     let next = nextjs_answers();
     assert_eq!(next.dev_fqn(), "ztest-dev.amolw.fyi");
     assert_eq!(next.dev_port_key(), "APP_DEV_PORT");
     assert_eq!(
-        next.vhost_dev_path(),
-        "/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf"
+        next.vhost_dev_path().as_deref(),
+        Some("/etc/nginx/sites-available/ztest-dev.amolw.fyi.conf")
     );
-    assert_eq!(next.templates_dir(), "/home/amolw/docker/docker/nextjs");
+    assert_eq!(
+        next.templates_dir().as_deref(),
+        Some("/home/amolw/docker/docker/nextjs")
+    );
 
     let mut hyphenated = laravel_answers();
     hyphenated.project = "my-app".into();
@@ -638,8 +684,8 @@ fn nextjs_env_updates_are_minimal() {
             "UID",
             "GID",
             "APP_PORT",
-            "APP_DEV_PORT",
             "APP_URL",
+            "APP_DEV_PORT",
             "NEXT_TELEMETRY_DISABLED"
         ]
     );
@@ -654,4 +700,132 @@ fn nextjs_env_updates_are_minimal() {
     assert_eq!(value("APP_DEV_PORT"), "9112");
     assert_eq!(value("APP_URL"), "https://ztest.amolw.fyi");
     assert_eq!(value("NEXT_TELEMETRY_DISABLED"), "1");
+}
+
+// ----- Standalone stacks (the app's own compose file) -----
+
+#[test]
+fn detect_standalone_from_compose_file() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("homelab-dev-detect-sa-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let d = dir.display().to_string();
+    assert_eq!(config::detect_stack(&d), None);
+    fs::write(dir.join("docker-compose.yml"), "services: {}\n").unwrap();
+    assert_eq!(config::detect_stack(&d), Some(Stack::Standalone));
+    // artisan still wins over the compose file.
+    fs::write(dir.join("artisan"), "").unwrap();
+    assert_eq!(config::detect_stack(&d), Some(Stack::Laravel));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn standalone_plan_rewrites_compose_and_skips_extra_steps() {
+    let (a, dir) = standalone_answers("plan", BLINKO_COMPOSE, Some(BTreeSet::new()));
+    let plan = generate::build_plan(&a, None);
+
+    // The rewrite action carries loopback-pinned ports.
+    let rewrite = plan
+        .iter()
+        .find_map(|p| match p {
+            Action::RewriteCompose { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("rewrite action");
+    assert!(rewrite.contains("- \"127.0.0.1:1111:1111\""));
+    assert!(rewrite.contains("image: blinkospace/blinko:latest"));
+
+    // No db/rustfs/mc/tweaks steps, no template copies.
+    assert!(plan.iter().all(|p| !matches!(p, Action::Db(_))));
+    assert!(
+        plan.iter()
+            .all(|p| !matches!(p, Action::EnsureMc | Action::PolicyFile { .. } | Action::PatchTweaks))
+    );
+    assert!(plan.iter().all(|p| !matches!(p, Action::Run(s) if s.program == "cp" || s.program == "mc")));
+
+    // Image-only stack: compose up without --build.
+    let up = plan
+        .iter()
+        .find_map(|p| match p {
+            Action::Run(s) if s.args.contains(&"up".to_string()) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("compose up step");
+    assert!(!up.args.contains(&"--build".to_string()));
+
+    // One vhost (no dev vhost), proxying the compose port.
+    let vhosts: Vec<&generate::Step> = plan
+        .iter()
+        .find_map(|p| match p {
+            Action::Run(s) if s.program == "tee" => Some(vec![s]),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert_eq!(vhosts.len(), 1);
+    let conf = vhosts[0].stdin.clone().unwrap();
+    assert!(conf.contains("server_name blinko.amolw.fyi;"));
+    assert!(conf.contains("proxy_pass http://127.0.0.1:1111;"));
+    assert!(conf.contains("proxy_buffering off;"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn standalone_env_updates_are_minimal() {
+    let (_, aws) = keys();
+    let (a, dir) = standalone_answers("env", BLINKO_COMPOSE, None);
+    let updates = generate::env_updates(&a, "dbpw", &aws, "redispw");
+    let keys: Vec<&str> = updates.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, vec!["UID", "GID", "APP_PORT", "APP_URL"]);
+    let value = |k: &str| {
+        updates
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("APP_URL"), "https://blinko.amolw.fyi");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn standalone_with_build_section_uses_build_flag() {
+    let compose = "services:\n  web:\n    build: .\n    ports:\n      - '8080:8080'\n";
+    let (a, dir) = standalone_answers("build", compose, Some(BTreeSet::new()));
+    let plan = generate::build_plan(&a, None);
+    let up = plan
+        .iter()
+        .find_map(|p| match p {
+            Action::Run(s) if s.args.contains(&"up".to_string()) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("compose up step");
+    assert!(up.args.contains(&"--build".to_string()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn standalone_remaps_conflicting_port() {
+    let (a, dir) = standalone_answers("conflict", BLINKO_COMPOSE, Some(BTreeSet::from([1111])));
+    let plan = generate::build_plan(&a, None);
+    let rewrite = plan
+        .iter()
+        .find_map(|p| match p {
+            Action::RewriteCompose { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("rewrite action");
+    assert!(rewrite.contains("- \"127.0.0.1:9100:1111\""));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn standalone_missing_compose_file_fails_gracefully() {
+    let mut a = standalone_answers("missing", BLINKO_COMPOSE, None).0;
+    a.project_dir = "/nonexistent-homelab-dev-test".into();
+    // Plan building does not panic; the rewrite becomes a failing step.
+    let plan = generate::build_plan(&a, None);
+    assert!(
+        plan.iter()
+            .any(|p| matches!(p, Action::Run(s) if s.program == "false"))
+    );
 }
